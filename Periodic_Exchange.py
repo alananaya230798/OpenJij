@@ -216,14 +216,32 @@ class PeriodicDFT:
         dev = PeriodicDevice(Hb, resolved, anchors, orbs, Deltas, float(np.linalg.norm(cvec)),
                              float(np.linalg.norm(dvec)), self.kgrid, self.axis, self.vertex,
                              info=dict(file=str(self.file), original_atoms=orig,
-                                       region_text=f"disjoint (nearest, minimum image; {self.weight} "
-                                                   f">= {self.w_min:g})",
+                                       region_text="disjoint (nearest, minimum image; " + (
+                                           f"||Delta_aa||_F >= {1000 * self.w_min:g} meV)"
+                                           if self.weight == "delta" else
+                                           f"|m_a| >= {self.w_min:g} muB)"),
                                        region_moments_muB=rep, built_method="liechtenstein",
-                                       vertex=self.vertex))
+                                       vertex=self.vertex, basis=self.basis))
         dev.vertex_sets["liechtenstein"] = (Deltas, orbs)
         if self.verbose:
-            print(dev.summary())
-            print("Mulliken moment per region:\n" + RG.format_moment_report(rep), flush=True)
+            from Device_Builder import _banner, _section, _close, _report_vertices, _weight_text
+            _banner("PeriodicDFT", "liechtenstein")
+            _section("Periodic cell")
+            print(f"File:               {self.file}")
+            print(f"Cell:               {Hb.na} atoms, {Hb.no} orbitals (basis {self.basis}), "
+                  f"length {L:.3f} Ang along axis {self.axis}")
+            print(f"k grid:             {self.kgrid[0]} points along axis {self.axis} "
+                  f"(shift {self.kgrid[1]}), no electrodes")
+            _section("Defect placement")
+            for k, (r, a) in enumerate(zip(resolved, anchors)):
+                print(f"Defect {'ij'[k]}:           {r.label} ({r.kind}), anchor {r.anchor} in the file "
+                      f"-> atom {a}")
+            print(f"Distance:           {dev.anchor_distance:.3f} Ang (anchors), "
+                  f"{dev.distance:.3f} Ang (centers), minimum image")
+            _report_vertices(f"disjoint (nearest, minimum image, {_weight_text(self.weight, self.w_min)}); "
+                             f"vertex '{self.vertex}'", {"liechtenstein": (Deltas, orbs)})
+            print("Mulliken moment per region:\n" + RG.format_moment_report(rep))
+            _close()
         self.built = dev
         return dev
 
@@ -234,12 +252,14 @@ class PeriodicDFT:
 def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
                                 prefactor: float = -1.0 / (2 * np.pi), time_reversal: bool = True,
                                 orbital_resolved: bool = True, orbital_kernel: str = "classes",
-                                comm=None, verbose: bool = False):
+                                comm=None, verbose: bool = False, header=None):
     """ExchangeResult of LKAG on the periodic cell (see the module docstring).
 
     The vertex is D(k) on the region orbitals ('full', the whole region block) or its
     atomic on-site blocks ('onsite', dev.vertex). (k, z) pairs are distributed over
     the MPI ranks of `comm`; rank 0 returns the result, the others None.
+    verbose: True -> run header and result (rank 0); 2 -> also one line per (k, z).
+    header : optional [(label, value)] rows printed after 'Method' in the run header.
     """
     import J_dependencies as JD
     if orbital_kernel not in ("classes", "none"):
@@ -275,6 +295,19 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
     R_all = rhs.toarray(); R_I, R_J = R_all[:, :nI], R_all[:, nI:]
     p = complex(prefactor)
     t0 = time.perf_counter()
+    if verbose and rank == 0:
+        if header is None:
+            header = [("Basis", dev.info["basis"])] if dev.info.get("basis") else []
+        kt = f"{n_k} along axis {ax} (shift {shift})"
+        if time_reversal:
+            kt += f", {len(klist)} after time-reversal folding (k, -k)"
+        rows = [("Transport axis", f"{ax} (periodic, no electrodes)"),
+                ("k points", kt),
+                ("Vertex orbitals", f"i={nI}, j={nJ} (overlap {np.intersect1d(oI, oJ).size}), "
+                                    f"vertex '{dev.vertex}'"),
+                ("Contour energies", f"{len(z)}" + (f" on {size} ranks" if size > 1 else "")),
+                ("Prefactor", f"{p.real:.6f}")]
+        JD.print_exchange_header("liechtenstein (periodic)", rows, header)
     cur_k, mats = None, None
     for ik, ie in tasks:
         if ik != cur_k:                                   # H(k), S(k), D(k) once per k
@@ -321,6 +354,9 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
             return None
     J_k = 1000.0 * np.imag(K.sum(axis=1))                 # J of each k point (time_reversal:
     kp3 = np.zeros((len(klist), 3)); kp3[:, ax] = klist   # average of k and -k); J = sum_k w_k J_k
+    if verbose:
+        JD.print_exchange_result(float(np.dot(kw, J_k)), "liechtenstein, periodic",
+                                 time.perf_counter() - t0)
     return JD.ExchangeResult(
         method="liechtenstein", J_meV=float(np.dot(kw, J_k)), J_k_meV=J_k,
         kpoints=kp3, k_weights=kw, energies=z, contour_weights=w, weighted_kernel_kE=K,

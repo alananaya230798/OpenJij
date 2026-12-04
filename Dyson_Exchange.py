@@ -18,20 +18,23 @@ anchor), Sigma_H the self-energy of a downfolded adatom,
 Methods (all from the SAME two single-defect calculations)
 ----------------------------------------------------------
 'rkky_sup'          G = G_V, V = V_1 + V_2 (spin-averaged single-defect potentials)
-                    vertices: own Delta of each single-defect file
 'liechtenstein_sup' G_s = G_V,s, V_s = sum_d (V_d + s Delta_d / 2)
   (alias 'lkag_sup')
-                    vertices='own' (default): own Delta of each single-defect
-                        file inside its region.
-                    vertices='region': total Delta of the superposed state in
-                        each region (region model, as for a DFT two-defect
-                        device).
-                    For every method the regions are DISJOINT (region='disjoint'
-                    by default, see regions.py): overlapping clouds change |m| in
-                    the overlap, which breaks the force theorem and double counts
-                    sum_a Delta_i(a) m_j(a).
-In the weak-coupling limit liechtenstein_sup with vertices='own' tends to
-rkky_sup at every distance.
+Vertices (both methods; regions are DISJOINT, region='disjoint' by default,
+see regions.py):
+    vertices='region' (default): total Delta_i + Delta_j of the superposed
+        state inside each region. The disjoint regions partition the total
+        exchange field; the force theorem rotates each region's field rigidly,
+        partner tail included, which is the definition used for a two-defect
+        DFT device. Both methods see the SAME potential (V_1 + V_2) in G, so
+        they should also see the same field in the vertices.
+    vertices='own' (testing): own Delta of each single-defect file inside its
+        region; the partner's tail inside a region is kept fixed (first order
+        in each Delta).
+    Overlapping regions change |m| in the overlap, which breaks the force
+    theorem and double counts sum_a Delta_i(a) m_j(a); they are refused.
+In the weak-coupling limit (delta_scale -> 0) liechtenstein_sup tends to
+rkky_sup at every distance, for either vertex choice.
 
 The pristine-G0 method 'rkky' belongs to PristineTiled; the Dyson engine keeps
 it only as an internal cross-check (calculate_exchange_dyson(...,
@@ -76,7 +79,7 @@ Usage
     result = calculate_exchange_dyson(system, "rkky_sup", energies=En,
                                       contour_weights=weights)
     result = calculate_exchange_dyson(system, "liechtenstein_sup", energies=En,
-                                      contour_weights=weights, vertices="own")
+                                      contour_weights=weights, vertices="region")
 """
 from __future__ import annotations
 
@@ -89,7 +92,8 @@ from scipy import sparse
 from scipy.sparse.linalg import splu
 
 from Device_Builder import (Superposition, _PlotMixin, _R0_blocks, _distances, _semi, _section, _close,
-                            _max_abs, _report_vertices, _vertex_tails, _report_defect_electrodes)
+                            _max_abs, _report_vertices, _vertex_tails, _report_defect_electrodes,
+                            _banner)
 from defects_dependencies import pruned_index
 import regions as RG
 
@@ -221,8 +225,9 @@ class SuperpositionDyson(Superposition):
 
     downfold : True  -> adatoms folded into their carbons (exact),
                False -> adatoms removed (as plain rkky).
-    vertices : default vertex choice of 'liechtenstein_sup' ('own' or
-               'region'); can be overridden in calculate_exchange_dyson.
+    vertices : default vertex choice of 'rkky_sup' and 'liechtenstein_sup':
+               'region' (default, total Delta in each region) or 'own'
+               (testing); can be overridden in calculate_exchange_dyson.
 
     Default region 'disjoint' (inherited): every atom belongs to one defect
     ('dominant' own cloud by default, or 'nearest'), so the vertices never overlap.
@@ -404,7 +409,7 @@ class SuperpositionDyson(Superposition):
                       embedding_overlap_orbitals=overlap, delta_scale=lam,
                       vertex_overlap_orbitals=0,
                       vertices=self.vertices, region_moments_muB=moment_report,
-                      region_text=self._region_text()))
+                      region_text=self._region_text(), basis=self.basis))
         data = [p["d"] for p in per_defect]
         tails = _vertex_tails({"own": (own_v, list(system.orbs)), "region": (tot_v, list(system.orbs))},
                               left, right)
@@ -412,6 +417,7 @@ class SuperpositionDyson(Superposition):
             _report_defect_electrodes([(d["r"].label, d["ends"]) for d in data], tails,
                                       self.ends_tol, self.overlap_tol, verbose=False)
         if self.verbose:
+            _banner("SuperpositionDyson", "rkky_sup / liechtenstein_sup")
             self._report_host(lay, Hhost, anchors, dist, adist, left, right)
             self._report_superposition(
                 data, shifts, rmss, [d["max_delta"] for d in data], overlap,
@@ -421,10 +427,11 @@ class SuperpositionDyson(Superposition):
             print(f"Orbitals in R:      {len(R)} of {n} device orbitals")
             print(f"R in electrode cells: {np.intersect1d(R, np.union1d(left, right)).size} orbitals")
             print(f"Overlap correction: {'yes' if dS_R is not None else 'no (orthogonal basis)'}")
+            _report_vertices(self._region_text() + f"; static part; vertices='{self.vertices}' "
+                             "(default for both methods)",
+                             {"region": (tot_v, list(system.orbs)),
+                              "own (testing)": (own_v, list(system.orbs))})
             print("Mulliken moment per region:\n" + RG.format_moment_report(moment_report))
-            _report_vertices(self._region_text() + " (static part)",
-                             {"rkky_sup / own": (own_v, list(system.orbs)),
-                              "region (total)": (tot_v, list(system.orbs))})
             if adatoms:
                 _section("Folded adatoms")
                 for ad in adatoms:
@@ -435,7 +442,6 @@ class SuperpositionDyson(Superposition):
                           f"max |H_CH| {_max_abs(np.asarray(ad.H_CH[0])):.3f} eV")
                     print(f"{'':20s}H on-site (mean, host frame) up {h_up:+.3f} / down {h_dn:+.3f} eV")
             _close()
-            print(system.summary(), flush=True)
         self.built = system
         return system
 
@@ -513,18 +519,18 @@ def calculate_exchange_dyson(system: DysonSystem, method: str, energies, contour
                              results_name: Optional[str] = None, write_results: bool = False,
                              comm=None, vertices: Optional[str] = None,
                              internal_checks: bool = False, solver: str = "sparse",
-                             orbital_kernel: str = "full", self_energy_mode: str = "compute"):
+                             orbital_kernel: str = "full", self_energy_mode: str = "compute",
+                             header=None):
     """J from the Dyson-equation methods. Returns an ExchangeResult (Gamma point).
 
     Same kernel and conventions as calculate_exchange:
         K(z) = Tr[Delta_i G_ij Delta_j G_ji]           rkky_sup
         K(z) = Tr[Delta_i G_up_ij Delta_j G_dn_ji]     liechtenstein_sup
         J    = 1000 * Im sum_z prefactor * w(z) * K(z)   [meV]
-    vertices        : liechtenstein_sup only; None -> the builder's choice.
-                      'own' (builder default): own Delta of
-                      each single-defect file (cloud model; regions may
-                      overlap). 'region': total Delta of the superposed state
-                      in each region (region model; disjoint regions).
+    vertices        : rkky_sup and liechtenstein_sup; None -> the builder's choice.
+                      'region' (builder default): total Delta of the superposed
+                      state in each (disjoint) region. 'own' (testing): own
+                      Delta of each single-defect file.
     vertex_downfold : 'linear' or 'full' correction of the rkky_sup vertices
                       of downfolded adatoms (liechtenstein_sup always 'full').
     comm            : optional MPI communicator; energies are distributed.
@@ -539,18 +545,20 @@ def calculate_exchange_dyson(system: DysonSystem, method: str, energies, contour
                       n_i x n_j x nE in memory), 'classes' (per energy, summed over
                       pairs of orbital classes), 'none' (only the integrated J_orb).
     self_energy_mode : 'compute', 'compute+write', or 'read' for electrode TBTGF I/O.
+    header          : optional [(label, value)] rows printed after 'Method' in the run
+                      header (run_exchange: builder and basis).
     """
     import J_dependencies as JD
     method = _method(method, internal_checks=internal_checks)
     if vertex_downfold not in ("linear", "full"):
         raise ValueError("vertex_downfold must be 'linear' or 'full'")
     if vertices is None:
-        vertices = system.info.get("vertices", "own")
+        vertices = system.info.get("vertices", "region")
     if vertices not in ("own", "region"):
         raise ValueError("vertices must be 'own' or 'region'")
-    use_total = method == "liechtenstein_sup" and vertices == "region"
+    use_total = method in ("rkky_sup", "liechtenstein_sup") and vertices == "region"
     if use_total and system.info.get("vertex_overlap_orbitals", 0):
-        raise ValueError("liechtenstein_sup with vertices='region' requires disjoint vertex "
+        raise ValueError(f"{method} with vertices='region' requires disjoint vertex "
                          "regions; reduce radius or use vertices='own'")
     if solver not in ("sparse", "dyson"):
         raise ValueError("solver must be 'sparse' or 'dyson'")
@@ -666,18 +674,23 @@ def calculate_exchange_dyson(system: DysonSystem, method: str, energies, contour
     import time
     t_start = time.perf_counter()
     if verbose and rank == 0:
-        _section("Dyson exchange")
-        vert = (f"vertices='{vertices}'" if method == "liechtenstein_sup"
-                else f"own vertices, vertex_downfold='{vertex_downfold}'")
-        print(f"Method:             {method} ({vert})")
-        print(f"Solver:             {solver}")
-        print(f"Defect region R:    {nR} orbitals of {n}")
-        print(f"Vertex orbitals:    i={len(li)}, j={len(lj)} "
-              f"(overlap {np.intersect1d(system.R[li], system.R[lj]).size})")
-        print(f"Folded adatoms:     {len(system.adatoms)}")
-        print(f"Contour energies:   {len(z_array)}" + (f" on {size} ranks" if size > 1 else ""))
-        print(f"Prefactor:          {prefactor.real if isinstance(prefactor, complex) else prefactor:.6f}")
-        print("========================================", flush=True)
+        vert = f"vertices='{vertices}'" if method in ("rkky_sup", "liechtenstein_sup") else "own vertices"
+        if method != "liechtenstein_sup" and system.adatoms:
+            vert += f", vertex_downfold='{vertex_downfold}'"
+        rows = [("Transport axis", f"{'ABC'.index(system.semi_L[1])} (open, electrodes "
+                                   f"{system.semi_L} / {system.semi_R})"),
+                ("k points", "Gamma only (1)"),
+                ("Solver", solver),
+                ("Defect region R", f"{nR} orbitals of {n}"),
+                ("Vertex orbitals", f"i={len(li)}, j={len(lj)} "
+                                    f"(overlap {np.intersect1d(system.R[li], system.R[lj]).size})"),
+                ("Folded adatoms", f"{len(system.adatoms)}"),
+                ("Contour energies", f"{len(z_array)}" + (f" on {size} ranks" if size > 1 else "")),
+                ("Self-energies", self_energy_mode),
+                ("Prefactor", f"{complex(prefactor).real:.6f}")]
+        if header is None and system.info.get("basis"):
+            header = [("Basis", system.info["basis"])]
+        JD.print_exchange_header(f"{method} ({vert})", rows, header)
 
     for ie in range(rank, len(z_array), size):
         z = z_array[ie]
@@ -721,9 +734,7 @@ def calculate_exchange_dyson(system: DysonSystem, method: str, energies, contour
 
     J_k = 1000.0 * np.imag(kernels.sum(axis=1))
     if verbose:
-        _section("Result")
-        print(f"J = {J_k[0]:.6f} meV   ({method}, {time.perf_counter() - t_start:.1f} s)")
-        _close()
+        JD.print_exchange_result(J_k[0], method, time.perf_counter() - t_start)
     result = JD.ExchangeResult(
         method=method, J_meV=float(J_k[0]), J_k_meV=J_k, kpoints=k0[None, :],
         k_weights=np.ones(1), energies=z_array, contour_weights=w_array,

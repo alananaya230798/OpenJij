@@ -1,7 +1,4 @@
 """Minimal disk/MPI helpers for J_dependencies.py.
-
-# BEGIN RESTART-SAFE CACHE V2
-
 TBTGF uses bulk B(z)=z*S-H-Sigma, not the raw self-energy Sigma.
 This module writes both spin channels, regardless of which one exchange uses.
 """

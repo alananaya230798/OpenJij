@@ -1,0 +1,1301 @@
+Executable      : siesta
+Version         : 5.2.0
+Architecture    : x86_64
+Compiler version: GNU-12.3.0
+Compiler flags  : -m64 -fPIC -O3 -march=native -ftree-vectorize -fexpensive-optimizations -funroll-loops -fprefetch-loop-arrays -fallow-argument-mismatch -fno-second-underscore -fallow-argument-mismatch -O3 -march=native
+Parallelisations: MPI
+NetCDF support
+NetCDF-4 support
+NetCDF-4 MPI-IO support
+Lua support
+Native ELPA support
+DFT-D3 support
+
+Runtime information:
+* Directory : /dtu/hpc.data/3b/7/209984/J_GNRs/Elec/siesta
+* Running on 24 nodes in parallel.
+>> Start of run:   1-JUN-2026  20:40:25
+
+                           *********************** 
+                           *  WELCOME TO SIESTA  * 
+                           *********************** 
+
+ NOTE: Siesta V5 introduces some new defaults for basis-set generation
+ NOTE: which might lead to slightly different numerical results.
+ NOTE: Please see the manual for full details and compatibility measures.
+
+
+reinit: Reading from standard input
+reinit: Dumping input in INPUT_TMP.88993
+************************** Dump of input data file ****************************
+SolutionMethod        Diagon
+SystemName  Elec
+SystemLabel Elec
+==================================================
+==================================================
+# for spin polarized Calculations
+Spin polarized
+==================================================
+==================================================
+# Details about DFT
+PAO.BasisSize   SZP
+XC.functional   GGA
+XC.authors      PBE
+==================================================
+==================================================
+# K-points
+%block kgrid_Monkhorst_Pack
+ 100    0      0      0.0
+ 0      1      0      0.0
+ 0      0      1      0.0
+%endblock kgrid_Monkhorst_Pack
+==================================================
+==================================================
+# Structure
+%include Elec.fdf #Change to desired structure
+==================================================
+==================================================
+# SCF variables
+DM.MixSCF1   T
+MaxSCFIterations      500           # Maximum number of SCF iter
+DM.MixingWeight       0.05          # New DM amount for next SCF cycle
+DM.Tolerance          1.d-4         # Tolerance in maximum difference
+DM.UseSaveDM          true          # to use continuation files
+DM.NumberPulay        5
+==================================================
+==================================================
+# MD variables
+# Output variables
+WriteMullikenPop                1
+WriteBands                      .false.
+SaveRho                         .true.
+SaveDeltaRho                    .false.
+SaveHS                          .true.
+SaveElectrostaticPotential      .false.
+SaveTotalPotential              no
+WriteCoorXmol                   .false.
+WriteMDXmol                     .false.
+WriteMDhistory                  .false.
+WriteEigenvalues                .false.
+************************** End of input data file *****************************
+
+reinit: -----------------------------------------------------------------------
+reinit: System Name: Elec
+reinit: -----------------------------------------------------------------------
+reinit: System Label: Elec
+reinit: -----------------------------------------------------------------------
+
+NOTE on units for spin output: 
+{S} is the spin magnetic moment, in units of the Bohr magneton,
+assuming a g-factor for the electron spin of exactly 2.
+The spin magnetic moment is then numerically equal to the charge inbalance,
+in units of electrons, between the spin-up and -down channels.
+
+
+initatom: Reading input for the pseudopotentials and atomic orbitals ----------
+Species number:   1 Atomic number:    6 Label: C
+Species number:   2 Atomic number:    1 Label: H
+
+Ground state valence configuration (from tables):   2s02  2p02  3d00  4f00
+Ground state valence configuration (from tables):   1s01  2p00  3d00  4f00
+
+---- Processing specs for species: C
+Reading pseudopotential information in formatted form from:
+  C.psf
+
+---- Processing specs for species: H
+Reading pseudopotential information in formatted form from:
+  H.psf
+
+---- Pseudopotential check for  C
+
+Pseudized shells:
+2s( 2.00) rc: 1.54
+2p( 2.00) rc: 1.54
+3d( 0.00) rc: 1.54
+4f( 0.00) rc: 1.54
+Valence configuration for ps generation: (assumed as above)
+
+---- Pseudopotential check for  H
+
+Pseudized shells:
+1s( 1.00) rc: 1.31
+2p( 0.00) rc: 1.31
+3d( 0.00) rc: 0.37
+4f( 0.00) rc: 1.31
+Valence configuration for ps generation: (assumed as above)
+For C, standard SIESTA heuristics set lmxkb to 3
+ (one more than the basis l, including polarization orbitals).
+Use PS.lmax or PS.KBprojectors blocks to override.
+For H, standard SIESTA heuristics set lmxkb to 2
+ (one more than the basis l, including polarization orbitals).
+Use PS.lmax or PS.KBprojectors blocks to override.
+
+<basis_specs>
+===============================================================================
+C                    Z=   6    Mass=  12.011        Charge= 0.17977+309
+Lmxo=2 Lmxkb= 3    BasisType=split      Semic=F
+L=0  Nsemic=0  Cnfigmx=2
+          i=1  nzeta=1  polorb=0  (2s)
+            splnorm:   0.15000    
+               vcte:    40.000    
+               rinn:  -0.90000    
+               qcoe:    0.0000    
+               qyuk:    0.0000    
+               qwid:   0.10000E-01
+                rcs:    0.0000    
+            lambdas:    1.0000    
+L=1  Nsemic=0  Cnfigmx=2
+          i=1  nzeta=1  polorb=1  (2p)  (to be polarized perturbatively)
+            splnorm:   0.15000    
+               vcte:    40.000    
+               rinn:  -0.90000    
+               qcoe:    0.0000    
+               qyuk:    0.0000    
+               qwid:   0.10000E-01
+                rcs:    0.0000    
+            lambdas:    1.0000    
+L=2  Nsemic=0  Cnfigmx=3
+          i=1  nzeta=0  polorb=0  (3d)  (perturbative polarization orbital) (from 2p)
+-------------------------------------------------------------------------------
+L=0  Nkbl=1  erefs: 0.17977+309
+L=1  Nkbl=1  erefs: 0.17977+309
+L=2  Nkbl=1  erefs: 0.17977+309
+L=3  Nkbl=1  erefs: 0.17977+309
+===============================================================================
+</basis_specs>
+
+Using PAO.SplitTailNorm
+atom: Called for C                     (Z =   6)
+Maximum radius (at nrval) set to   50.00000 8518
+
+read_vps: Pseudopotential generation method:
+read_vps: ATM3      Troullier-Martins                       
+Valence charge in pseudo generation:    4.00000
+
+read_vps: Pseudopotential includes a core correction:
+read_vps: Pseudo-core for xc-correction
+
+xc_check: Exchange-correlation functional:
+xc_check: GGA Perdew, Burke & Ernzerhof 1996
+V l=0 = -2*Zval/r beyond r=  1.5301
+V l=1 = -2*Zval/r beyond r=  1.5301
+V l=2 = -2*Zval/r beyond r=  1.5255
+V l=3 = -2*Zval/r beyond r=  1.5209
+All V_l potentials equal beyond r=  1.5301
+This should be close to max(r_c) in ps generation
+All pots = -2*Zval/r beyond r=  1.5301
+Using small-core scheme (local charge) for Vlocal
+
+VLOCAL_FROM_CHLOCAL: 99.0% of the norm of Vloc inside     18.541 Ry
+VLOCAL_FROM_CHLOCAL: 99.9% of the norm of Vloc inside     42.256 Ry
+atom: Maximum radius for chlocal:    1.82644
+atom: Maximum radius for r*vlocal+2*Zval:    1.67511
+
+KBgen: Kleinman-Bylander projectors: 
+GHOST: No ghost state for L =  0
+   l= 0   rc=  1.692044   el= -1.009801   Ekb=  5.314402   kbcos=  0.315912
+GHOST: No ghost state for L =  1
+   l= 1   rc=  1.695451   el= -0.388707   Ekb= -3.809256   kbcos= -0.367247
+GHOST: No ghost state for L =  2
+   l= 2   rc=  1.791879   el=  0.012917   Ekb= -0.981302   kbcos= -0.010051
+GHOST: No ghost state for L =  3
+   l= 3   rc=  1.843044   el=  0.019225   Ekb= -0.405518   kbcos= -0.001379
+
+KBgen: Total number of Kleinman-Bylander projectors:  16
+atom: -------------------------------------------------------------------------
+
+atom: SANKEY-TYPE ORBITALS:
+
+SPLIT: Orbitals with angular momentum L= 0
+
+SPLIT: Basis orbitals for state 2s
+
+SPLIT: PAO cut-off radius determined from an
+SPLIT: energy shift=  0.010000 Ry
+Split based on tail norm
+
+   izeta = 1
+                 lambda =    1.000000
+                     rc =    4.484389
+                 energy =   -0.998570
+                kinetic =    0.874019
+    potential(screened) =   -1.872589
+       potential(ionic) =   -5.445290
+
+SPLIT: Orbitals with angular momentum L= 1
+
+SPLIT: Basis orbitals for state 2p
+
+SPLIT: PAO cut-off radius determined from an
+SPLIT: energy shift=  0.010000 Ry
+Split based on tail norm
+
+   izeta = 1
+                 lambda =    1.000000
+                     rc =    5.435719
+                 energy =   -0.377508
+                kinetic =    2.447669
+    potential(screened) =   -2.825178
+       potential(ionic) =   -6.274171
+
+POLgen: Perturbative polarization orbital with L=  2
+
+POLgen: Polarization orbital for state 2p
+Split based on tail norm
+
+   izeta = 1
+                     rc =    5.435719
+                 energy =    1.173406
+                kinetic =    2.356550
+    potential(screened) =   -1.183144
+       potential(ionic) =   -4.051721
+atom: Total number of Sankey-type orbitals:  9
+
+atm_pop: Valence configuration (for local Pseudopot. screening):
+ 2s( 2.00)                                                            
+ 2p( 2.00)                                                            
+ 3d( 0.00)                                                            
+Vna: chval, zval:    4.00000   4.00000
+
+Vna:  Cut-off radius for the neutral-atom potential:   5.435719
+comcore: Pseudo-core radius Rcore=  1.772167
+
+atom: _________________________________________________________________________
+
+<basis_specs>
+===============================================================================
+H                    Z=   1    Mass=  1.0080        Charge= 0.17977+309
+Lmxo=1 Lmxkb= 2    BasisType=split      Semic=F
+L=0  Nsemic=0  Cnfigmx=1
+          i=1  nzeta=1  polorb=1  (1s)  (to be polarized perturbatively)
+            splnorm:   0.15000    
+               vcte:    40.000    
+               rinn:  -0.90000    
+               qcoe:    0.0000    
+               qyuk:    0.0000    
+               qwid:   0.10000E-01
+                rcs:    0.0000    
+            lambdas:    1.0000    
+L=1  Nsemic=0  Cnfigmx=2
+          i=1  nzeta=0  polorb=0  (2p)  (perturbative polarization orbital) (from 1s)
+-------------------------------------------------------------------------------
+L=0  Nkbl=1  erefs: 0.17977+309
+L=1  Nkbl=1  erefs: 0.17977+309
+L=2  Nkbl=1  erefs: 0.17977+309
+===============================================================================
+</basis_specs>
+
+Using PAO.SplitTailNorm
+atom: Called for H                     (Z =   1)
+Maximum radius (at nrval) set to   50.00000 8518
+
+read_vps: Pseudopotential generation method:
+read_vps: ATM3      Troullier-Martins                       
+Valence charge in pseudo generation:    1.00000
+
+xc_check: Exchange-correlation functional:
+xc_check: GGA Perdew, Burke & Ernzerhof 1996
+V l=0 = -2*Zval/r beyond r=  1.3024
+V l=1 = -2*Zval/r beyond r=  1.2958
+V l=2 = -2*Zval/r beyond r=  1.2790
+All V_l potentials equal beyond r=  1.3011
+This should be close to max(r_c) in ps generation
+All pots = -2*Zval/r beyond r=  1.3024
+Using small-core scheme (local charge) for Vlocal
+
+VLOCAL_FROM_CHLOCAL: 99.0% of the norm of Vloc inside     25.643 Ry
+VLOCAL_FROM_CHLOCAL: 99.9% of the norm of Vloc inside     58.442 Ry
+atom: Maximum radius for chlocal:    1.51933
+atom: Maximum radius for r*vlocal+2*Zval:    1.37795
+
+KBgen: Kleinman-Bylander projectors: 
+GHOST: No ghost state for L =  0
+   l= 0   rc=  1.430269   el= -0.477200   Ekb= -1.961550   kbcos= -0.361909
+GHOST: No ghost state for L =  1
+   l= 1   rc=  1.504113   el=  0.007219   Ekb= -0.426716   kbcos= -0.026433
+GHOST: No ghost state for L =  2
+   l= 2   rc=  1.531614   el=  0.012944   Ekb= -0.378617   kbcos= -0.002147
+
+KBgen: Total number of Kleinman-Bylander projectors:   9
+atom: -------------------------------------------------------------------------
+
+atom: SANKEY-TYPE ORBITALS:
+
+SPLIT: Orbitals with angular momentum L= 0
+
+SPLIT: Basis orbitals for state 1s
+
+SPLIT: PAO cut-off radius determined from an
+SPLIT: energy shift=  0.010000 Ry
+Split based on tail norm
+
+   izeta = 1
+                 lambda =    1.000000
+                     rc =    5.232664
+                 energy =   -0.466073
+                kinetic =    0.940168
+    potential(screened) =   -1.406241
+       potential(ionic) =   -1.931533
+
+POLgen: Perturbative polarization orbital with L=  1
+
+POLgen: Polarization orbital for state 1s
+Split based on tail norm
+
+   izeta = 1
+                     rc =    5.232664
+                 energy =    0.680845
+                kinetic =    1.330686
+    potential(screened) =   -0.649841
+       potential(ionic) =   -1.137677
+atom: Total number of Sankey-type orbitals:  4
+
+atm_pop: Valence configuration (for local Pseudopot. screening):
+ 1s( 1.00)                                                            
+ 2p( 0.00)                                                            
+Vna: chval, zval:    1.00000   1.00000
+
+Vna:  Cut-off radius for the neutral-atom potential:   5.232664
+
+atom: _________________________________________________________________________
+
+prinput: Basis input 
+
+PAO.BasisType split     
+
+%block ChemicalSpeciesLabel
+    1    6 C                       # Species index, atomic number, species label
+    2    1 H                       # Species index, atomic number, species label
+%endblock ChemicalSpeciesLabel
+
+%block PAO.Basis                 # Define Basis set
+# WARNING: This information might be incomplete!
+C                     2                    # Species label, number of l-shells
+ n=2   0   1                         # n, l, Nzeta 
+   4.484   
+   1.000   
+ n=2   1   1 P   1                   # n, l, Nzeta, Polarization, NzetaPol
+   5.436   
+   1.000   
+H                     1                    # Species label, number of l-shells
+ n=1   0   1 P   1                   # n, l, Nzeta, Polarization, NzetaPol
+   5.233   
+   1.000   
+%endblock PAO.Basis
+
+prinput: ----------------------------------------------------------------------
+
+Dumping basis to NetCDF file C.ion.nc
+Dumping basis to NetCDF file H.ion.nc
+coor:   Atomic-coordinates input format  =     Cartesian coordinates
+coor:                                          (in Angstroms)
+
+siesta: Atomic coordinates (Bohr) and species
+siesta:      0.01421  49.36311  47.24315  1        1
+siesta:      0.00143  54.11508  47.24315  1        2
+siesta:      0.00696  58.86266  47.24315  1        3
+siesta:      0.00143  63.61025  47.24315  1        4
+siesta:      0.01421  68.36222  47.24315  1        5
+siesta:      1.37554  47.02267  47.24315  1        6
+siesta:      1.33340  51.73314  47.24315  1        7
+siesta:      1.33663  56.48984  47.24315  1        8
+siesta:      1.33663  61.23549  47.24315  1        9
+siesta:      1.33340  65.99219  47.24315  1       10
+siesta:      1.37554  70.70265  47.24315  1       11
+siesta:      3.99128  47.02267  47.24315  1       12
+siesta:      4.03343  51.73314  47.24315  1       13
+siesta:      4.03020  56.48984  47.24315  1       14
+siesta:      4.03019  61.23549  47.24315  1       15
+siesta:      4.03343  65.99219  47.24315  1       16
+siesta:      3.99128  70.70265  47.24315  1       17
+siesta:      5.35262  49.36311  47.24315  1       18
+siesta:      5.36539  54.11508  47.24315  1       19
+siesta:      5.35986  58.86266  47.24315  1       20
+siesta:      5.36539  63.61025  47.24315  1       21
+siesta:      5.35262  68.36222  47.24315  1       22
+siesta:      8.06444  49.36311  47.24315  1       23
+siesta:      8.05167  54.11508  47.24315  1       24
+siesta:      8.05719  58.86266  47.24315  1       25
+siesta:      8.05167  63.61025  47.24315  1       26
+siesta:      8.06444  68.36222  47.24315  1       27
+siesta:      9.42577  47.02267  47.24315  1       28
+siesta:      9.38363  51.73314  47.24315  1       29
+siesta:      9.38686  56.48984  47.24315  1       30
+siesta:      9.38686  61.23549  47.24315  1       31
+siesta:      9.38363  65.99219  47.24315  1       32
+siesta:      9.42577  70.70265  47.24315  1       33
+siesta:     12.04152  47.02267  47.24315  1       34
+siesta:     12.08366  51.73314  47.24315  1       35
+siesta:     12.08043  56.48984  47.24315  1       36
+siesta:     12.08043  61.23549  47.24315  1       37
+siesta:     12.08366  65.99219  47.24315  1       38
+siesta:     12.04152  70.70265  47.24315  1       39
+siesta:     13.40285  49.36311  47.24315  1       40
+siesta:     13.41562  54.11508  47.24315  1       41
+siesta:     13.41009  58.86266  47.24315  1       42
+siesta:     13.41562  63.61025  47.24315  1       43
+siesta:     13.40285  68.36222  47.24315  1       44
+siesta:      0.35489  45.12392  47.24315  2       45
+siesta:      0.35489  72.60141  47.24315  2       46
+siesta:      5.01193  45.12392  47.24315  2       47
+siesta:      5.01193  72.60141  47.24315  2       48
+siesta:      8.40512  45.12392  47.24315  2       49
+siesta:      8.40512  72.60141  47.24315  2       50
+siesta:     13.06216  45.12392  47.24315  2       51
+siesta:     13.06216  72.60141  47.24315  2       52
+
+siesta: System type = chain     
+
+initatomlists: Number of atoms, orbitals, and projectors:     52   428   776
+
+siesta: ******************** Simulation parameters ****************************
+siesta:
+siesta: The following are some of the parameters of the simulation.
+siesta: A complete list of the parameters used, including default values,
+siesta: can be found in file out.fdf
+siesta:
+redata: Spin configuration                          = collinear
+redata: Number of spin components                   = 2
+redata: Time-Reversal Symmetry                      = T
+redata: Spin spiral                                 = F
+redata: Long output                                 =   F
+redata: Number of Atomic Species                    =        2
+redata: Charge density info will appear in .RHO file
+redata: Write Mulliken charges (when)               = geometry+end
+redata: Write Mulliken Pop.                         = Atomic and Orbital charges
+redata: Write Hirshfeld charges (when)              = none
+redata: Write Voronoi charges (when)                = none
+redata: Write spin charge (when)                    = scf
+redata: Matel table size (NRTAB)                    =     1024
+redata: Mesh Cutoff                                 =   300.0000 Ry
+redata: Net charge of the system                    =     0.0000 |e|
+redata: Min. number of SCF Iter                     =        0
+redata: Max. number of SCF Iter                     =      500
+redata: SCF convergence failure will abort job
+redata: SCF mix quantity                            = Hamiltonian
+redata: Mix DM or H after convergence               =   F
+redata: Recompute H after scf cycle                 =   F
+redata: Mix DM in first SCF step                    =   T
+redata: Write Pulay info on disk                    =   F
+redata: New DM Occupancy tolerance                  = 0.000000000001
+redata: No kicks to SCF
+redata: DM Mixing Weight for Kicks                  =     0.5000
+redata: Require Harris convergence for SCF          =   F
+redata: Harris energy tolerance for SCF             =     0.000100 eV
+redata: Require DM convergence for SCF              =   T
+redata: DM tolerance for SCF                        =     0.000100
+redata: Require EDM convergence for SCF             =   F
+redata: EDM tolerance for SCF                       =     0.001000 eV
+redata: Require H convergence for SCF               =   T
+redata: Hamiltonian tolerance for SCF               =     0.001000 eV
+redata: Require (free) Energy convergence for SCF   =   F
+redata: (free) Energy tolerance for SCF             =     0.000100 eV
+redata: Antiferro initial spin density              =   F
+redata: Using DFT-D3 dispersion                     =   F
+redata: Using Saved Data (generic)                  =   F
+redata: Use continuation files for DM               =   T
+redata: Neglect nonoverlap interactions             =   F
+redata: Method of Calculation                       = Diagonalization
+redata: Electronic Temperature                      =   299.9863 K
+redata: Fix the spin of the system                  =   F
+redata: Max. number of TDED Iter                    =        1
+redata: Number of TDED substeps                     =        3
+redata: Dynamics option                             = Single-point calculation
+mix.SCF: Pulay mixing                            = Pulay
+mix.SCF:    Variant                              = stable
+mix.SCF:    History steps                        = 5
+mix.SCF:    Linear mixing weight                 =     0.050000
+mix.SCF:    Mixing weight                        =     0.050000
+mix.SCF:    SVD condition                        = 0.1000E-07
+mix.SCF: Spin-component mixing                   all
+redata: Save all siesta data in one NC              =   F
+redata: ***********************************************************************
+
+%block SCF.Mixers
+  Pulay
+%endblock SCF.Mixers
+
+%block SCF.Mixer.Pulay
+  # Mixing method
+  method pulay
+  variant stable
+
+  # Mixing options
+  weight 0.0500
+  weight.linear 0.0500
+  history 5
+%endblock SCF.Mixer.Pulay
+
+DM_history_depth set to one: no extrapolation allowed by default for geometry relaxation
+Size of DM history Fstack: 1
+Total number of electrons:   184.000000
+Total ionic charge:   184.000000
+
+* ProcessorY, Blocksize:    6  18
+
+
+* Orbital distribution balance (max,min):    18    14
+
+k-point displ. along   1 input, could be:     0.00    0.50
+ Kpoints in:           51 . Kpoints trimmed:           51
+
+siesta: k-grid: Number of k-points = 51
+siesta: k-points from Monkhorst-Pack grid
+siesta: k-cutoff (effective) =    25.000 Ang
+siesta: k-point supercell and displacements
+siesta: k-grid:   100     0     0      0.000
+siesta: k-grid:     0     1     0      0.000
+siesta: k-grid:     0     0     1      0.000
+
+diag: Algorithm                                     = D&C
+diag: Parallel over k                               =   F
+diag: Use parallel 2D distribution                  =   T
+diag: Parallel block-size                           = 18
+diag: Parallel distribution                         =     4 x     6
+diag: Used triangular part                          = Lower
+diag: Absolute tolerance                            =  0.100E-15
+diag: Orthogonalization factor                      =  0.100E-05
+diag: Memory factor                                 =  1.0000
+
+superc: Internal auxiliary supercell:     3 x     1 x     1  =       3
+superc: Number of atoms, orbitals, and projectors:    156   1284   2328
+
+
+ts: **************************************************************
+ts: Save H and S matrices                           =    T
+ts: Save DM and EDM matrices                        =    T
+ts: Only save the overlap matrix S                  =    F
+ts: **************************************************************
+
+************************ Begin: TS CHECKS AND WARNINGS ************************
+************************ End: TS CHECKS AND WARNINGS **************************
+
+
+                     ====================================
+                        Single-point calculation
+                     ====================================
+
+superc: Internal auxiliary supercell:     3 x     1 x     1  =       3
+superc: Number of atoms, orbitals, and projectors:    156   1284   2328
+
+outcell: Unit cell vectors (Ang):
+        8.520000    0.000000    0.000000
+        0.000000   62.297561    0.000000
+        0.000000    0.000000   50.000000
+
+outcell: Cell vector modules (Ang)   :    8.520000   62.297561   50.000000
+outcell: Cell angles (23,13,12) (deg):     90.0000     90.0000     90.0000
+outcell: Cell volume (Ang**3)        :  26538.7609
+<dSpData1D:S at geom step 0
+  <sparsity:sparsity for geom step 0
+    nrows_g=428 nrows=18 sparsity=.0434 nnzs=7953, refcount: 7>
+  <dData1D:(new from dSpData1D) n=7953, refcount: 1>
+refcount: 1>
+new_DM -- step:     1
+Initializing Density Matrix...
+
+Attempting to read DM from file... Succeeded by increasing the number of spin-components...
+DM from file:
+<dSpData2D:IO-DM: Elec.DM
+  <sparsity:IO-DM: Elec.DM
+    nrows_g=428 nrows=18 sparsity=.0434 nnzs=7953, refcount: 1>
+  <dData2D:(new from dSpData2D) n=7953 m=1, refcount: 1>
+refcount: 1>
+DM to be used:
+<dSpData2D:Re-structured SpM
+  <sparsity:sparsity for geom step 0
+    nrows_g=428 nrows=18 sparsity=.0434 nnzs=7953, refcount: 8>
+  <dData2D:(new in restruct) n=7953 m=2, refcount: 1>
+refcount: 1>
+No. of atoms with KB's overlaping orbs in proc 0. Max # of overlaps:      25     165
+
+InitMesh: MESH = 90 x 720 x 540 = 34992000
+InitMesh: Mesh cutoff (required, used) =   300.000   308.395 Ry
+New grid distribution [1]: sub = 2
+New grid distribution [2]: sub = 2
+New grid distribution [3]: sub = 2
+Setting up quadratic distribution...
+
+stepf: Fermi-Dirac step function
+
+siesta: Program's energy decomposition (eV):
+siesta: Ebs     =     -2662.377525
+siesta: Eions   =     11341.393875
+siesta: Ena     =      2400.487215
+siesta: Ekin    =      4588.664953
+siesta: Enl     =      -465.695205
+siesta: Eso     =         0.000000
+siesta: Edftu   =         0.000000
+siesta: DEna    =        51.979040
+siesta: DUscf   =         7.734036
+siesta: DUext   =         0.000000
+siesta: Ex      =     -2250.907477
+siesta: Ec      =      -219.636309
+siesta: Exc     =     -2470.543785
+siesta: EbV     =         0.000000
+siesta: eta*DQ  =         0.000000
+siesta: Emadel  =         0.000000
+siesta: Emeta   =         0.000000
+siesta: Emolmec =         0.000000
+siesta: Ekinion =         0.000000
+siesta: Eharris =     -7228.767621
+siesta: Etot    =     -7228.767621
+siesta: FreeEng =     -7228.767659
+
+        iscf     Eharris(eV)        E_KS(eV)     FreeEng(eV)     dDmax    Ef(eV) dHmax(eV)
+   scf:    1    -7228.767621    -7228.767621    -7228.767659  0.000011 -5.404221  0.001052
+     spin moment: {S} , |S| = {        0.0        0.0    0.00000 }     0.00000
+timer: Routine,Calls,Time,% = IterSCF        1      14.210  73.88
+   scf:    2    -7228.767621    -7228.767621    -7228.767659  0.000001 -5.404200  0.000850
+     spin moment: {S} , |S| = {        0.0        0.0    0.00000 }     0.00000
+
+SCF Convergence by DM+H criterion
+max |DM_out - DM_in|         :     0.0000009462
+max |H_out - H_in|      (eV) :     0.0008500819
+SCF cycle converged after 2 iterations
+
+Using DM_out to compute the final energy and forces
+No. of atoms with KB's overlaping orbs in proc 0. Max # of overlaps:      25     165
+
+siesta: E_KS(eV) =            -7228.7676
+
+siesta: E_KS - E_eggbox =     -7228.7676
+
+siesta: Atomic forces (eV/Ang):
+----------------------------------------
+   Tot    0.000000    0.000000   -0.000000
+----------------------------------------
+   Max    0.007461
+   Res    0.003661    sqrt( Sum f_i^2 / 3N )
+----------------------------------------
+   Max    0.007461    constrained
+
+Stress tensor Voigt[x,y,z,yz,xz,xy] (kbar):       -2.56       -0.01       -0.00        0.00        0.00        0.00
+(Free)E + p*V (eV/cell)    -7214.5636
+Target enthalpy (eV/cell)    -7228.7677
+
+mulliken: Atomic and Orbital Populations:
+
+mulliken: Spin UP 
+
+Species: C                   
+Atom  Qatom  Qorb
+               2s      2py     2pz     2px     3Pdxy   3Pdyz   3Pdz2   3Pdxz   
+               3Pdx2-y2
+   1  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   2  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   3  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+   4  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   5  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   6  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+   7  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+   8  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+   9  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  10  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  11  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  12  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  13  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  14  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  15  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  16  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  17  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  18  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  19  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  20  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  21  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  22  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  23  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  24  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  25  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  26  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  27  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  28  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  29  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  30  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  31  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  32  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  33  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  34  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  35  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  36  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  37  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  38  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  39  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  40  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  41  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  42  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  43  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  44  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+
+Species: H                   
+Atom  Qatom  Qorb
+               1s      2Ppy    2Ppz    2Ppx    
+  45  0.430   0.438   0.007   0.004  -0.018
+  46  0.430   0.438   0.007   0.004  -0.018
+  47  0.430   0.438   0.007   0.004  -0.018
+  48  0.430   0.438   0.007   0.004  -0.018
+  49  0.430   0.438   0.007   0.004  -0.018
+  50  0.430   0.438   0.007   0.004  -0.018
+  51  0.430   0.438   0.007   0.004  -0.018
+  52  0.430   0.438   0.007   0.004  -0.018
+
+mulliken: Qtot =       92.000
+
+mulliken: Spin DOWN 
+
+Species: C                   
+Atom  Qatom  Qorb
+               2s      2py     2pz     2px     3Pdxy   3Pdyz   3Pdz2   3Pdxz   
+               3Pdx2-y2
+   1  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   2  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   3  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+   4  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   5  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   6  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+   7  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+   8  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+   9  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  10  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  11  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  12  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  13  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  14  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  15  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  16  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  17  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  18  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  19  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  20  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  21  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  22  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  23  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  24  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  25  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  26  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  27  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  28  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  29  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  30  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  31  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  32  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  33  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  34  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  35  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  36  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  37  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  38  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  39  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  40  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  41  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  42  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  43  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  44  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+
+Species: H                   
+Atom  Qatom  Qorb
+               1s      2Ppy    2Ppz    2Ppx    
+  45  0.430   0.438   0.007   0.004  -0.018
+  46  0.430   0.438   0.007   0.004  -0.018
+  47  0.430   0.438   0.007   0.004  -0.018
+  48  0.430   0.438   0.007   0.004  -0.018
+  49  0.430   0.438   0.007   0.004  -0.018
+  50  0.430   0.438   0.007   0.004  -0.018
+  51  0.430   0.438   0.007   0.004  -0.018
+  52  0.430   0.438   0.007   0.004  -0.018
+
+mulliken: Qtot =       92.000
+
+Mulliken Atomic Populations:
+Atom #   charge [q] valence [e]      Sz [e]  Species
+     1    -0.015237    4.015237    0.000000  C
+     2    -0.002940    4.002940    0.000000  C
+     3    -0.002194    4.002194    0.000000  C
+     4    -0.002940    4.002940    0.000000  C
+     5    -0.015237    4.015237    0.000000  C
+     6    -0.116993    4.116993    0.000000  C
+     7    -0.000660    4.000660    0.000000  C
+     8    -0.002699    4.002699    0.000000  C
+     9    -0.002699    4.002699   -0.000000  C
+    10    -0.000660    4.000660   -0.000000  C
+    11    -0.116993    4.116993   -0.000000  C
+    12    -0.116993    4.116993    0.000000  C
+    13    -0.000660    4.000660    0.000000  C
+    14    -0.002699    4.002699   -0.000000  C
+    15    -0.002699    4.002699    0.000000  C
+    16    -0.000660    4.000660    0.000000  C
+    17    -0.116993    4.116993    0.000000  C
+    18    -0.015237    4.015237    0.000000  C
+    19    -0.002940    4.002940    0.000000  C
+    20    -0.002194    4.002194    0.000000  C
+    21    -0.002940    4.002940    0.000000  C
+    22    -0.015237    4.015237   -0.000000  C
+    23    -0.015237    4.015237    0.000000  C
+    24    -0.002940    4.002940   -0.000000  C
+    25    -0.002194    4.002194   -0.000000  C
+    26    -0.002940    4.002940    0.000000  C
+    27    -0.015237    4.015237    0.000000  C
+    28    -0.116993    4.116993    0.000000  C
+    29    -0.000660    4.000660    0.000000  C
+    30    -0.002699    4.002699   -0.000000  C
+    31    -0.002699    4.002699    0.000000  C
+    32    -0.000660    4.000660    0.000000  C
+    33    -0.116993    4.116993    0.000000  C
+    34    -0.116993    4.116993    0.000000  C
+    35    -0.000660    4.000660    0.000000  C
+    36    -0.002699    4.002699    0.000000  C
+    37    -0.002699    4.002699    0.000000  C
+    38    -0.000660    4.000660   -0.000000  C
+    39    -0.116993    4.116993    0.000000  C
+    40    -0.015237    4.015237    0.000000  C
+    41    -0.002940    4.002940   -0.000000  C
+    42    -0.002194    4.002194    0.000000  C
+    43    -0.002940    4.002940    0.000000  C
+    44    -0.015237    4.015237   -0.000000  C
+    45     0.139627    0.860373   -0.000000  H
+    46     0.139627    0.860373   -0.000000  H
+    47     0.139627    0.860373    0.000000  H
+    48     0.139627    0.860373    0.000000  H
+    49     0.139627    0.860373    0.000000  H
+    50     0.139627    0.860373    0.000000  H
+    51     0.139627    0.860373    0.000000  H
+    52     0.139627    0.860373   -0.000000  H
+-------------------------------------------
+ Total     0.000000                0.000000
+
+siesta: Program's energy decomposition (eV):
+siesta: Ebs     =     -2662.386092
+siesta: Eions   =     11341.393875
+siesta: Ena     =      2400.487215
+siesta: Ekin    =      4588.664497
+siesta: Enl     =      -465.695145
+siesta: Eso     =         0.000000
+siesta: Edftu   =         0.000000
+siesta: DEna    =        51.979347
+siesta: DUscf   =         7.734034
+siesta: DUext   =         0.000000
+siesta: Ex      =     -2250.907389
+siesta: Ec      =      -219.636304
+siesta: Exc     =     -2470.543693
+siesta: EbV     =         0.000000
+siesta: eta*DQ  =         0.000000
+siesta: Emadel  =         0.000000
+siesta: Emeta   =         0.000000
+siesta: Emolmec =         0.000000
+siesta: Ekinion =         0.000000
+siesta: Eharris =     -7228.767621
+siesta: Etot    =     -7228.767621
+siesta: FreeEng =     -7228.767659
+
+siesta: Final energy (eV):
+siesta:  Band Struct. =   -2662.386092
+siesta:       Kinetic =    4588.664497
+siesta:       Hartree =   82850.458150
+siesta:         Edftu =       0.000000
+siesta:       Eso     =       0.000000
+siesta:    Ext. field =       0.000000
+siesta:         Exch. =   -2250.907389
+siesta:         Corr. =    -219.636304
+siesta:     Bulk bias =       0.000000
+siesta:   Exch.-corr. =   -2470.543693
+siesta:  Ion-electron = -170171.140079
+siesta:       Ion-ion =   77973.793504
+siesta:       Ekinion =       0.000000
+siesta: D3 dispersion =       0.000000
+siesta:         Total =   -7228.767621
+siesta:         Fermi =      -5.404200
+
+siesta: Stress tensor (static) (eV/Ang**3):
+siesta:    -0.001600    0.000000    0.000000
+siesta:     0.000000   -0.000005    0.000000
+siesta:     0.000000    0.000000   -0.000001
+
+siesta: Cell volume =      26538.760871 Ang**3
+
+siesta: Pressure (static):
+siesta:                Solid            Molecule  Units
+siesta:           0.00000583          0.00000577  Ry/Bohr**3
+siesta:           0.00053522          0.00053017  eV/Ang**3
+siesta:           0.85751662          0.84943318  kBar
+(Free)E+ p_basis*V_orbitals  =       -7212.965636
+(Free)Eharris+ p_basis*V_orbitals  =       -7212.965636
+
+mulliken: Atomic and Orbital Populations:
+
+mulliken: Spin UP 
+
+Species: C                   
+Atom  Qatom  Qorb
+               2s      2py     2pz     2px     3Pdxy   3Pdyz   3Pdz2   3Pdxz   
+               3Pdx2-y2
+   1  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   2  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   3  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+   4  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   5  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   6  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+   7  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+   8  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+   9  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  10  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  11  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  12  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  13  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  14  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  15  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  16  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  17  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  18  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  19  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  20  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  21  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  22  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  23  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  24  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  25  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  26  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  27  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  28  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  29  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  30  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  31  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  32  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  33  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  34  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  35  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  36  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  37  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  38  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  39  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  40  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  41  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  42  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  43  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  44  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+
+Species: H                   
+Atom  Qatom  Qorb
+               1s      2Ppy    2Ppz    2Ppx    
+  45  0.430   0.438   0.007   0.004  -0.018
+  46  0.430   0.438   0.007   0.004  -0.018
+  47  0.430   0.438   0.007   0.004  -0.018
+  48  0.430   0.438   0.007   0.004  -0.018
+  49  0.430   0.438   0.007   0.004  -0.018
+  50  0.430   0.438   0.007   0.004  -0.018
+  51  0.430   0.438   0.007   0.004  -0.018
+  52  0.430   0.438   0.007   0.004  -0.018
+
+mulliken: Qtot =       92.000
+
+mulliken: Spin DOWN 
+
+Species: C                   
+Atom  Qatom  Qorb
+               2s      2py     2pz     2px     3Pdxy   3Pdyz   3Pdz2   3Pdxz   
+               3Pdx2-y2
+   1  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   2  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   3  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+   4  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+   5  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+   6  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+   7  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+   8  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+   9  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  10  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  11  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  12  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  13  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  14  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  15  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  16  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  17  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  18  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  19  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  20  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  21  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  22  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  23  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  24  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  25  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  26  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  27  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  28  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  29  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  30  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  31  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  32  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  33  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  34  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  35  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  36  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  37  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.006
+              0.006
+  38  2.000   0.475   0.508   0.489   0.511   0.004   0.005  -0.003   0.005
+              0.006
+  39  2.058   0.498   0.531   0.485   0.525   0.003   0.002  -0.000   0.006
+              0.008
+  40  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+  41  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  42  2.001   0.474   0.508   0.490   0.511   0.004   0.006  -0.003   0.005
+              0.006
+  43  2.001   0.474   0.508   0.490   0.512   0.004   0.006  -0.003   0.006
+              0.006
+  44  2.008   0.475   0.512   0.488   0.510   0.004   0.006  -0.003   0.006
+              0.007
+
+Species: H                   
+Atom  Qatom  Qorb
+               1s      2Ppy    2Ppz    2Ppx    
+  45  0.430   0.438   0.007   0.004  -0.018
+  46  0.430   0.438   0.007   0.004  -0.018
+  47  0.430   0.438   0.007   0.004  -0.018
+  48  0.430   0.438   0.007   0.004  -0.018
+  49  0.430   0.438   0.007   0.004  -0.018
+  50  0.430   0.438   0.007   0.004  -0.018
+  51  0.430   0.438   0.007   0.004  -0.018
+  52  0.430   0.438   0.007   0.004  -0.018
+
+mulliken: Qtot =       92.000
+
+Mulliken Atomic Populations:
+Atom #   charge [q] valence [e]      Sz [e]  Species
+     1    -0.015237    4.015237    0.000000  C
+     2    -0.002940    4.002940    0.000000  C
+     3    -0.002194    4.002194    0.000000  C
+     4    -0.002940    4.002940    0.000000  C
+     5    -0.015237    4.015237    0.000000  C
+     6    -0.116993    4.116993    0.000000  C
+     7    -0.000660    4.000660    0.000000  C
+     8    -0.002699    4.002699    0.000000  C
+     9    -0.002699    4.002699   -0.000000  C
+    10    -0.000660    4.000660   -0.000000  C
+    11    -0.116993    4.116993   -0.000000  C
+    12    -0.116993    4.116993    0.000000  C
+    13    -0.000660    4.000660    0.000000  C
+    14    -0.002699    4.002699   -0.000000  C
+    15    -0.002699    4.002699    0.000000  C
+    16    -0.000660    4.000660    0.000000  C
+    17    -0.116993    4.116993    0.000000  C
+    18    -0.015237    4.015237    0.000000  C
+    19    -0.002940    4.002940    0.000000  C
+    20    -0.002194    4.002194    0.000000  C
+    21    -0.002940    4.002940    0.000000  C
+    22    -0.015237    4.015237   -0.000000  C
+    23    -0.015237    4.015237    0.000000  C
+    24    -0.002940    4.002940   -0.000000  C
+    25    -0.002194    4.002194   -0.000000  C
+    26    -0.002940    4.002940    0.000000  C
+    27    -0.015237    4.015237    0.000000  C
+    28    -0.116993    4.116993    0.000000  C
+    29    -0.000660    4.000660    0.000000  C
+    30    -0.002699    4.002699   -0.000000  C
+    31    -0.002699    4.002699    0.000000  C
+    32    -0.000660    4.000660    0.000000  C
+    33    -0.116993    4.116993    0.000000  C
+    34    -0.116993    4.116993    0.000000  C
+    35    -0.000660    4.000660    0.000000  C
+    36    -0.002699    4.002699    0.000000  C
+    37    -0.002699    4.002699    0.000000  C
+    38    -0.000660    4.000660   -0.000000  C
+    39    -0.116993    4.116993    0.000000  C
+    40    -0.015237    4.015237    0.000000  C
+    41    -0.002940    4.002940   -0.000000  C
+    42    -0.002194    4.002194    0.000000  C
+    43    -0.002940    4.002940    0.000000  C
+    44    -0.015237    4.015237   -0.000000  C
+    45     0.139627    0.860373   -0.000000  H
+    46     0.139627    0.860373   -0.000000  H
+    47     0.139627    0.860373    0.000000  H
+    48     0.139627    0.860373    0.000000  H
+    49     0.139627    0.860373    0.000000  H
+    50     0.139627    0.860373    0.000000  H
+    51     0.139627    0.860373    0.000000  H
+    52     0.139627    0.860373   -0.000000  H
+-------------------------------------------
+ Total     0.000000                0.000000
+
+siesta: Electric dipole (a.u.)  =    0.000000   -0.000000    0.000000
+siesta: Electric dipole (Debye) =    0.000000   -0.000000    0.000000
+
+cite: Please see "Elec.bib" for an exhaustive BiBTeX file.
+cite: Please clearly indicate Siesta version in published work: 5.2.0
+cite: This calculation has made use of the following articles
+cite: which are encouraged to be cited in a published work.
+        Primary SIESTA paper
+          DOI: www.doi.org/10.1088/0953-8984/14/11/302
+
+
+>> End of run:   1-JUN-2026  20:41:15
+Job completed

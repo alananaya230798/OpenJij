@@ -1,0 +1,91 @@
+
+timer: Number of nodes = 40
+timer: Number of threads per node = 1
+timer: Busiest calculating node was node = 0
+timer: Times refer to node = 0
+timer: Total elapsed wall-clock time (sec) =      980.718
+timer: CPU times (sec):
+Calc: Sum, Avge, myNode, Avg/Max =   39228.607     980.715     980.718   1.000
+Comm: Sum, Avge, myNode, Avg/Max =       0.000       0.000       0.000     NaN
+Tot:  Sum, Avge, myNode, Avg/Max =   39228.607     980.715     980.718   1.000
+Program times printed if >  0.000E+00 of total
+
+Program            Calls     Prg.com  Prg.com     Prg.tot  Prg.tot Nod.avg
+                                     /Tot.com             /Tot.tot/Nod.max
+siesta                 1       0.000   0.0000     980.718   1.0000   1.000
+Setup                  1       0.000   0.0000       0.311   0.0003   0.995
+bands                  1       0.000   0.0000       0.000   0.0000   0.832
+KSV_init               1       0.000   0.0000       0.000   0.0000   0.838
+IterGeom               1       0.000   0.0000     539.082   0.5497   1.000
+geom_init              1       0.000   0.0000      26.037   0.0265   1.000
+state_init             1       0.000   0.0000       0.813   0.0008   0.953
+hsparse                1       0.000   0.0000       0.019   0.0000   0.940
+overlap                1       0.000   0.0000       0.017   0.0000   0.860
+Setup_H0               1       0.000   0.0000      12.945   0.0132   0.999
+naefs                  2       0.000   0.0000       0.004   0.0000   0.970
+dnaefs                 1       0.000   0.0000       0.002   0.0000   0.998
+two-body               1       0.000   0.0000       0.000   0.0000   0.821
+MolMec                 2       0.000   0.0000       0.000   0.0000   0.432
+kinefsm                2       0.000   0.0000       0.035   0.0000   0.855
+nlefsm                 2       0.000   0.0000       0.383   0.0004   0.856
+DHSCF_Init             1       0.000   0.0000      12.774   0.0130   0.995
+DHSCF1                 1       0.000   0.0000       0.143   0.0001   0.982
+InitMesh               1       0.000   0.0000       0.141   0.0001   0.982
+INITMESH               3       0.000   0.0000       2.112   0.0022   0.921
+DHSCF2                 1       0.000   0.0000      12.629   0.0129   0.995
+REMESH                 1       0.000   0.0000       2.337   0.0024   0.924
+BuildDISTR             2       0.000   0.0000       2.111   0.0022   0.921
+meshCom-Ca             3       0.000   0.0000       0.000   0.0000   0.784
+REORD                 14       0.000   0.0000       1.268   0.0013   0.917
+PHION                  1       0.000   0.0000       2.374   0.0024   0.830
+dscfComm               1       0.000   0.0000       0.226   0.0002   0.554
+COMM_BSC              50       0.000   0.0000      15.139   0.0154   0.896
+POISON                 7       0.000   0.0000      22.768   0.0232   0.993
+fft                   14       0.000   0.0000      18.423   0.0188   0.981
+setup_H                4       0.000   0.0000      48.287   0.0492   1.000
+DHSCF                  6       0.000   0.0000     228.183   0.2327   0.997
+DHSCF3                 6       0.000   0.0000     215.542   0.2198   1.000
+rhoofd                 6       0.000   0.0000       8.391   0.0086   0.910
+OtoM                   7       0.000   0.0000       0.404   0.0004   0.636
+XC                     6       0.000   0.0000      20.789   0.0212   0.939
+GXC-CellXC             6       0.000   0.0000      13.981   0.0143   0.970
+gridxc@cellXC          6       0.000   0.0000      13.981   0.0143   0.970
+vmat                   5       0.000   0.0000       6.759   0.0069   0.941
+MtoO                   5       0.000   0.0000       0.573   0.0006   0.547
+IterSCF                3       0.000   0.0000     485.316   0.4949   0.998
+compute_dm             3       0.000   0.0000     448.144   0.4570   1.000
+diagon                 3       0.000   0.0000     448.139   0.4569   1.000
+c-eigval              42       0.000   0.0000     205.295   0.2093   1.000
+c-buildHS             42       0.000   0.0000       0.346   0.0004   0.857
+cdiag                136       0.000   0.0000     691.639   0.7052   0.999
+cdiag1               136       0.000   0.0000      24.607   0.0251   0.987
+cdiag2               136       0.000   0.0000      75.644   0.0771   0.997
+cdiag3               136       0.000   0.0000     554.734   0.5656   1.000
+c-eigvec              42       0.000   0.0000     209.512   0.2136   0.999
+cdiag4                94       0.000   0.0000      28.319   0.0289   0.990
+c-buildD              42       0.000   0.0000      33.271   0.0339   0.996
+MIXER                  2       0.000   0.0000       0.007   0.0000   0.872
+PostSCF                1       0.000   0.0000      26.676   0.0272   1.000
+FINAL_HF               1       0.000   0.0000      26.676   0.0272   1.000
+DHSCF4                 1       0.000   0.0000      12.641   0.0129   0.942
+dfscf                  1       0.000   0.0000       6.634   0.0068   0.890
+overfsm                1       0.000   0.0000       0.020   0.0000   0.864
+writeHSX               1       0.000   0.0000       0.797   0.0008   0.088
+state_analysis         1       0.000   0.0000       0.028   0.0000   0.055
+siesta_move            1       0.000   0.0000       0.000   0.0000   0.671
+Analysis               1       0.000   0.0000     440.482   0.4491   1.000
+pdos                   1       0.000   0.0000     285.015   0.2906   0.986
+optical                1       0.000   0.0000       0.000   0.0000   0.708
+MPI total              0       0.000   1.0000       0.000   0.0000
+
+Definitions:
+Program: Name of a time-profiled routine (or code section)
+Calls:   Number of profiled calls to a program
+Prg.com: CPU time in communications in one program in one node
+Tot.com: CPU time in communications in all progs. in one node
+Prg.tot: total CPU time in one program in one node
+Tot.tot: total CPU time in all programs in one node
+Nod.avg: average calculation time in one program across nodes
+Nod.max: maximum calculation time in one program across nodes
+Calculation time: CPU time excluding communications
+ 

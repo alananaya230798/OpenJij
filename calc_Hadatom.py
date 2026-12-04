@@ -40,7 +40,7 @@ METHODS = {
 
 # Method
 METHOD = "rkky"              # rkky, rkky_sup, lkag_sup
-BASIS = "pz+dz"             # pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2 (dz2 within 5 Ang of the anchors; "pz+dpi+dz2[6]" sets R), full
+BASIS = "pz+dpi+dz2[5]"      # pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2 (dz2 within 5 Ang of the anchors; "pz+dpi+dz2[6]" sets R), full
 N_IMP = 5
 N_BUFFER = 1
 NK = (1, 0, 0)
@@ -48,19 +48,19 @@ ALIGN = "vb"
 DOWNFOLD = True
 
 # Vertex regions (all methods): disjoint, never overlapping
-REGION = "disjoint"            # disjoint (default), radius, square, atom_mask ('all' removed)
-REGION_ASSIGN = None           # None -> 'dominant' (rkky, rkky_sup, lkag_sup) / 'nearest' (DFT devices)
+REGION = "disjoint"            # disjoint (default), radius, square, atom_mask
+REGION_ASSIGN = "nearest"           # None -> 'dominant' (rkky, rkky_sup, lkag_sup) / 'nearest' (DFT devices)
 REGION_WEIGHT = "delta"        # 'delta' (||H_up-H_dn|| per atom, eV) or 'mulliken' (|m_a|, muB)
 REGION_WMIN = 1e-3             # threshold: 1e-3 eV (1 meV, recommended) for 'delta';
                                # fast option: REGION_WEIGHT='mulliken' with 1e-3 muB
-                               # (no distance cutoff: REGION_RCUT was removed)
 DFT_RADIUS = 8.0               # only for REGION = 'radius' / 'square'
 SPARSITY_ATOL = 1e-6           # eliminate_zeros tolerance for every H/S read
 RKKY_NM_VERTEX_SOURCE = "fm"   # "fm" or "single"
 VERTEX = "full"                # 'full' (whole region block of H_up-H_dn) or 'onsite' (TB2J-style)
+SUP_VERTICES = "region"        # 'region' (default in rkkky_sup and lkag_sup) or 'own' (only option in rkky)
 
 # lkag (two-defect DFT files) only
-LKAG_REFERENCE = "FM"          # 'FM', 'AFM' or 'both' (both: J_FM, J_AFM and their mean)
+LKAG_REFERENCE = "both"          # 'FM', 'AFM' or 'both' (both: J_FM, J_AFM and their mean)
 PERIODIC = False               # True: periodic DFT cell with its k grid (no electrodes)
 TIME_REVERSAL = True           # periodic mode: fold k and -k exactly
 KGRID = None                   # periodic mode: None -> kgrid_Monkhorst_Pack of the DFT file
@@ -115,6 +115,7 @@ EFFECTIVE_DOWNFOLD = DOWNFOLD and not IS_DFT_DEVICE
 folder = Path("Examples/HydrogenAdatomInGNR") / f"{BASIS}_{METHOD}"
 results_name = f"Results_{DEFECT_I}_{DEFECT_J}_n{N_DIST}"
 results_name += f"_{REGION}"
+
 if REGION in ("radius", "square"):
     results_name += f"{DFT_RADIUS:.2f}"
 if IS_DFT_DEVICE:
@@ -128,6 +129,9 @@ if METHOD == "lkag" and LKAG_REFERENCE == "AFM":
     results_name += "_AFMref"
 if VERTEX == "onsite":
     results_name += "_onsite"
+if METHOD in ("rkky_sup", "lkag_sup"):
+    results_name += f"_{SUP_VERTICES}"
+
 
 SAVE_DOS = False                      # DOS computed with all MPI ranks inside run_exchange
 DOS_ENERGIES = np.linspace(-0.25, 0.25, 51)   # eV around E_F (was -0.25..25 eV)
@@ -205,6 +209,7 @@ def main():
         region_weight=REGION_WEIGHT,
         region_wmin=REGION_WMIN,
         vertex=VERTEX,
+        vertices=SUP_VERTICES if METHOD in ("rkky_sup", "lkag_sup") else "own", # for rkky_sup and lkag_sup
         temperature_check=TEMPERATURE_CHECK,
         sparsity_atol=SPARSITY_ATOL,
         # for rkky+nm 
@@ -260,3 +265,4 @@ def make_plots(run):
 
 if __name__ == "__main__":
     main()
+

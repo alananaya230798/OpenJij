@@ -105,25 +105,25 @@ def load_build(path, key, verbose: bool = True) -> Optional[dict]:
     path = Path(path)
     say = print if verbose else (lambda *a, **k: None)
     if not (path / "build_key.json").is_file() or not (path / "build.pkl").is_file():
-        say(f"[build cache] nothing cached in {path}; building", flush=True)
+        say(f"{'Build cache:':20s}nothing cached in {path}; building", flush=True)
         return None
     try:
         reason = _difference(json.loads((path / "build_key.json").read_text()), key)
     except Exception as exc:
         reason = f"unreadable key ({type(exc).__name__})"
     if reason:
-        say(f"[build cache] {reason}; rebuilding", flush=True)
+        say(f"{'Build cache:':20s}{reason}; rebuilding", flush=True)
         return None
     try:
         with open(path / "build.pkl", "rb") as f:
             payload = pickle.load(f)
     except Exception as exc:
-        say(f"[build cache] cannot load build.pkl ({type(exc).__name__}: {exc}); rebuilding", flush=True)
+        say(f"{'Build cache:':20s}cannot load build.pkl ({type(exc).__name__}: {exc}); rebuilding", flush=True)
         return None
     missing = [f["path"] for f in key["files"] if f["size"] is None]
     if missing:
-        say(f"[build cache] input files not found, using the cached build as it is: {missing}", flush=True)
-    say(f"[build cache] loaded the built device from {path} (no DFT file read)", flush=True)
+        say(f"{'Build cache:':20s}input files not found, using the cached build as it is: {missing}", flush=True)
+    say(f"{'Build cache:':20s}loaded the built device from {path} (no DFT file read)", flush=True)
     return payload
 
 

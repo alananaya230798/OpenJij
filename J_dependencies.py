@@ -567,6 +567,7 @@ def extract_single_Delta(
     radius=3.5,             # Angstrom; radius or square half-side
     atom_mask=None,         # NEW: original SP atom indices for region='atom_mask'
     dz2_atoms=None,         # local dz2 basis: ORIGINAL atoms with dz2 (None: from the host)
+    verbose=False,          # print the selection (the builders report the vertices)
 ):
     """
     Extract Delta = H_up - H_down and map it to host orbitals.
@@ -684,17 +685,18 @@ def extract_single_Delta(
             scores=scores, basis=basis, region=region)
 
     # 10. Report
-    print(f"\nBasis: {basis}")
-    print(f"Region: {region}")
-    if region == "radius":
-        print(f"Radius: {radius:.3f} Angstrom")
-    elif region == "square":
-        print(f"Square half-side: {radius:.3f} Angstrom")
-    print(f"Total defect atoms: {H_def.na}")
-    print(f"Selected magnetic atoms: {len(selected_atoms)}")
-    print(f"Selected orbitals: {len(orb_host)}")
-    print(f"Delta shape: {Delta.shape}")
-    print(f"Max |Delta|: {np.max(np.abs(Delta)):.6f} eV")
+    if verbose:
+        print(f"\nBasis: {basis}")
+        print(f"Region: {region}")
+        if region == "radius":
+            print(f"Radius: {radius:.3f} Angstrom")
+        elif region == "square":
+            print(f"Square half-side: {radius:.3f} Angstrom")
+        print(f"Total defect atoms: {H_def.na}")
+        print(f"Selected magnetic atoms: {len(selected_atoms)}")
+        print(f"Selected orbitals: {len(orb_host)}")
+        print(f"Delta shape: {Delta.shape}")
+        print(f"max |Delta_ab| (largest element): {np.max(np.abs(Delta)):.6f} eV")
     
     return Delta, orb_host, Delta_full
 
@@ -1394,6 +1396,45 @@ def evaluate_exchange_vertex(z, vertex):
     return D + correction
 
 
+# ---------------------------------------------------------------------------
+# Common run report (all exchange engines print the same header and result)
+# ---------------------------------------------------------------------------
+def report_section(title):
+    print(f"\n========== {title} ==========")
+
+
+def report_close():
+    print("========================================", flush=True)
+
+
+def report_rows(rows):
+    """rows: [(label, value)]; label padded as in the builder reports."""
+    for label, value in rows:
+        print(f"{label + ':':20s}{value}")
+
+
+def kpoint_text(kvals, kw=None, nk=None, trs=False):
+    """'Gamma only' or the number of k points of the grid (and the TRS folding)."""
+    kvals = np.atleast_2d(kvals)
+    if len(kvals) == 1 and np.allclose(kvals, 0):
+        return "Gamma only (1)"
+    txt = f"{len(kvals)}" + (f" (Monkhorst-Pack nk={tuple(nk)})" if nk is not None else "")
+    return txt + (", time-reversal folding" if trs else "")
+
+
+def print_exchange_header(method_text, rows, header=None):
+    """Header of an exchange run: Method, then the run rows (`header` first)."""
+    report_section("Exchange calculation")
+    report_rows([("Method", method_text)] + list(header or []) + list(rows))
+    report_close()
+
+
+def print_exchange_result(J_meV, method, seconds):
+    report_section("Result")
+    print(f"J = {J_meV:.6f} meV   ({method}, {seconds:.1f} s)")
+    report_close()
+
+
 def calculate_exchange(
     method,
     H_ref,
@@ -1429,6 +1470,7 @@ def calculate_exchange(
     hydrogen_j=None,
     mapped_c_orbs_i=None,
     mapped_c_orbs_j=None,
+    header=None,
 ): 
     """Compute exchange from a selected reference using sparse LU.
 
@@ -1506,7 +1548,13 @@ def calculate_exchange(
         rkky / rkky_nm: Tr[Delta_i G0_ij Delta_j G0_ji]
         liechtenstein:  Tr[Delta_i Gup_ij Delta_j Gdn_ji]
         The result uses 1000 * Im(sum_kE prefactor * weight * kernel) in meV.
+    verbose : True -> run header and result (rank 0); 2 -> also one line per
+        k point and contour energy.
+    header : optional [(label, value)] rows printed after 'Method' in the run
+        header (run_exchange: builder and basis).
     """    
+    import time
+    t_start = time.perf_counter()
     method = method.lower().strip()
 
     # Downfolding is opt-in and requires both impurities and their mappings.
@@ -1576,7 +1624,6 @@ def calculate_exchange(
             raise ValueError("Electrode directions must be +/-A, +/-B or +/-C")
         # Identify transport direction: A=0, B=1, C=2
         open_axis = "ABC".index(semi_L[1])
-        print("Transport axis:",open_axis)
         counts = {axis.lower(): max(1, int(count))     for axis, count in zip(axes, nk) }
         # Do not sample k along the transport direction
         if counts["xyz"[open_axis]] > 1:
@@ -1600,7 +1647,6 @@ def calculate_exchange(
         H_base = H_refs[0]
         # Electrode provider is selected after the k-point grid is known.
     # 1. Reading Perturbations
-    print("Reading Perturbations")
     Di, oi = _validate_vertex(Delta_i, orb_i, n, "i")
     Dj, oj = _validate_vertex(Delta_j, orb_j, n, "j")
 
@@ -1632,13 +1678,23 @@ def calculate_exchange(
     _validate_vertex(vertex_j["Delta"], orb_j_eff, n, "j effective")
     
     # 2. Complex Contour    
-    print("Reading CC")
     z_array = np.asarray(energies, dtype=np.complex128)
     w_array = np.asarray(contour_weights, dtype=np.complex128)
 
     # 3. K-points 
-    print("Reading kpts")
     kvals, kw = monkhorst_pack_grid(H_base, nk=nk, axes=axes, trs=trs)
+    if verbose and rank == 0:
+        rows = [("Transport axis", (f"{open_axis} (open, electrodes {semi_L} / {semi_R})"
+                                    if direct_leads else "none (no electrodes)")),
+                ("k points", kpoint_text(kvals, kw, nk, trs)),
+                ("Vertex orbitals", f"i={len(orb_i_eff)}, j={len(orb_j_eff)} "
+                                    f"(overlap {np.intersect1d(orb_i_eff, orb_j_eff).size})")]
+        if downfold:
+            rows.append(("Downfolded adatoms", "yes (vertex correction on the coupled carbons)"))
+        rows += [("Contour energies", f"{len(z_array)}" + (f" on {size} ranks" if size > 1 else "")),
+                 ("Self-energies", self_energy_mode),
+                 ("Prefactor", f"{complex(prefactor).real:.6f}")]
+        print_exchange_header(method, rows, header)
 
     # Save input perturbations and configuration once, on rank 0.
     config_error = None
@@ -1666,22 +1722,18 @@ def calculate_exchange(
     if direct_leads:
         if self_energy_mode in ("read", "compute+write"):
             from exchange_mpi_io import TBTGFProvider, write_electrode_tbtgf
-            print("Processing self energy:")
             se_folder = os.path.join(calculation_folder, "Self_Energies")
             if self_energy_mode == "compute+write":
-                print("writting self energy")
                 write_electrode_tbtgf(
                     se_folder, H_base, HamL, semi_L, HamR, semi_R,
                     z_array, nk=nk, axes=axes, trs=trs,
                     left_orbs=left_orbs, right_orbs=right_orbs,
                     lead_eta=lead_eta, mu=lead_mu, mpi=mpi)
-            print("Reading Self energy")
             self_energy = TBTGFProvider(
                 se_folder, H_base, HamL, HamR, semi_L, semi_R,
                 z_array, kvals, kw, left_orbs=left_orbs,
                 right_orbs=right_orbs, lead_eta=lead_eta, mu=lead_mu)
         else:
-            print("computing self energies")
             self_energy = recursive_leads_from_hamiltonians(
                 H_device=H_base,
                 HamL=HamL, semi_L=semi_L,
@@ -1693,7 +1745,6 @@ def calculate_exchange(
         raise ValueError("TBTGF modes require electrodes")
 
     # 4. Kernels
-    print("Generating kernel")
     kernels = np.zeros((len(kvals), len(z_array)), dtype=np.complex128)  # CHANGE: nk is a 3-tuple
     orb_integrated = np.zeros((len(orb_i_eff), len(orb_j_eff)), dtype=complex) if orbital_resolved else None
     if orbital_kernel not in ("full", "classes", "none"):
@@ -1719,8 +1770,6 @@ def calculate_exchange(
     p = complex(prefactor)
 
     #5. Loop over kpts
-    print("Looping over kpts")
-    print("Method:" ,method)
     for ik, kvec in enumerate(kvals):
         # 6. Get Hk,Sk
         Sk = sparse.csc_matrix(H_base.Sk(k=kvec, format="csr"), dtype=complex)
@@ -1813,7 +1862,7 @@ def calculate_exchange(
                     temp_file = os.path.join(
                         calculation_folder, results_name, "tmp", f"Orb_E{ie:08d}_K{ik:04d}.npy")
                     _atomic_npy(temp_file, weighted * contribution)
-            if verbose:
+            if verbose and verbose >= 2:
                 print(f"k={ik+1}/{len(kvals)} E={ie+1}/{len(z_array)} K={kernels[ik,ie]:.6g}")
     if comm is not None:
         from mpi4py import MPI
@@ -1862,6 +1911,8 @@ def calculate_exchange(
         class_names_j=names_j if class_kernels is not None else None)
     if (calculation_folder is not None) and (write_results ==True) :
         result.save(os.path.join(calculation_folder, results_name, "ExchangeResult.npz"))
+    if verbose:
+        print_exchange_result(J, method, time.perf_counter() - t_start)
     return result
 
 def get_R0_block(H, dim):
@@ -1924,7 +1975,7 @@ def select_retained_orbitals(H, H_idx, basis="pz", dz2_centres=None, dz2_atoms=N
 
     return np.asarray(retained_orbs, dtype=int)
 
-def prepare_hydrogen_downfold(H, H_idx, Z=1, basis="pz", dz2_atoms=None):
+def prepare_hydrogen_downfold(H, H_idx, Z=1, basis="pz", dz2_atoms=None, verbose=False):
     """
     Prepare local H-downfolding matrices.
     
@@ -1934,7 +1985,8 @@ def prepare_hydrogen_downfold(H, H_idx, Z=1, basis="pz", dz2_atoms=None):
     
     Returns local blocks and original orbital indices.
     """
-    print(f"Preparing Adadtom Downfolding",flush=True)
+    if verbose:
+        print("Preparing adatom downfolding", flush=True)
 
     if not H.spin.is_polarized:
         raise ValueError("A collinear spin-polarized H is required.")
@@ -1949,10 +2001,12 @@ def prepare_hydrogen_downfold(H, H_idx, Z=1, basis="pz", dz2_atoms=None):
     Hd = get_R0_block(H, 1) #dn
 
     if H.non_orthogonal:
-        print("0verlap matrix was found")
+        if verbose:
+            print("Overlap matrix was found")
         S = get_R0_block(H, H.dim - 1)
     else:
-        print("No overlap matrix was found")
+        if verbose:
+            print("No overlap matrix was found")
         S = eye(H.no, format="csr")
 
     def block(M, rows, cols):
@@ -1972,9 +2026,10 @@ def prepare_hydrogen_downfold(H, H_idx, Z=1, basis="pz", dz2_atoms=None):
         raise ValueError("No retained orbitals couple to hydrogen.")
     
     
-    print(f"Total retained orbitals: {len(orb_all)}")
-    print(f"Orbitals coupled to adatom: {len(orb)}")
-    print(f"Hydrogen orbitals: {len(h)}",flush=True)
+    if verbose:
+        print(f"Total retained orbitals: {len(orb_all)}")
+        print(f"Orbitals coupled to adatom: {len(orb)}")
+        print(f"Hydrogen orbitals: {len(h)}", flush=True)
     
     data = {
         "basis": basis,

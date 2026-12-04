@@ -15,8 +15,10 @@ The builder defines where the data come from; the method defines the kernel.
 
   method              builder             propagator            vertices
   'rkky'              PristineTiled       pristine G0           own Delta, single-defect files
-  'rkky_sup'          SuperpositionDyson  G0 + V1 + V2 (Dyson)  own Delta, single-defect files
-  'liechtenstein_sup' SuperpositionDyson  G0 + U1s + U2s        own Delta (default) or total
+  'rkky_sup'          SuperpositionDyson  G0 + V1 + V2 (Dyson)  total Delta in each region
+                                                                (default) or own Delta
+  'liechtenstein_sup' SuperpositionDyson  G0 + U1s + U2s        total Delta in each region
+                                                                (default) or own Delta
   'rkky_nm'           DFTDevice           NM two-defect DFT     FM two-defect DFT (default)
                                                                 or single-defect files
   'liechtenstein'     DFTDevice           FM two-defect DFT     FM two-defect DFT
@@ -38,8 +40,10 @@ PristineTiled  (method 'rkky')
 Superposition  (methods 'rkky_sup', 'liechtenstein_sup')
     Pristine host plus the single-defect perturbations of both defects,
         H_s = H_0 + sum_d [ V_d + s * Delta_d / 2 ],   s = +1 (up), -1 (down)
-    where V_d = (H_up + H_dn)/2 - H_0 is the scalar (nonmagnetic) part,
-    aligned to the host far from the defect. Adatom atoms are inserted.
+    where V_d = (H_up + H_dn)/2 - H_0 is the scalar (nonmagnetic) part, after
+    aligning each single-defect file to the host on the end cells of its
+    supercell (the parts facing the electrodes; align='ends'). Adatom atoms are
+    inserted.
     'rkky_sup' uses G of H_0 + sum V_d; 'liechtenstein_sup' uses G_up, G_down.
     No two-defect DFT calculation is needed for a given n_dist.
 
@@ -55,9 +59,9 @@ DFTDevice  (methods 'liechtenstein', 'rkky_nm')
 Vertex regions (all builders)
     region='disjoint' (default): every atom is assigned to one defect and kept if
     significant (regions.py). Assignment 'dominant' (larger own single-defect
-    ||Delta|| or |m|; default of the single-defect builders) or 'nearest' (Voronoi;
-    the only rule of DFTDevice). Weight threshold w_min (eV for 'delta', muB for
-    'mulliken'); no distance cutoff (r_cut was removed). 'radius', 'square' and 'atom_mask' remain,
+    ||Delta_aa||_F or |m_a|; default of the single-defect builders) or 'nearest'
+    (Voronoi; the only rule of DFTDevice). Weight threshold w_min (eV for 'delta':
+    Frobenius norm of the on-site block of Delta per atom; muB for 'mulliken'); no distance cutoff (r_cut was removed). 'radius', 'square' and 'atom_mask' remain,
     but no builder accepts overlapping vertices. The Mulliken moment captured by
     every region is reported (siesta.out, else the density matrix).
     With downfolding, the carbons coupled to each adatom must belong to its own
@@ -172,7 +176,24 @@ def _section(title: str) -> None:
 
 
 def _close() -> None:
-    print("========================================\n", flush=True)
+    print("========================================", flush=True)
+
+
+def _banner(builder: str, method: str) -> None:
+    """Title of a builder report (one per build)."""
+    t = f" BUILDER: {builder}  (method {method}) "
+    print("\n" + "#" * 12 + t + "#" * max(4, 60 - len(t)), flush=True)
+
+
+def _weight_text(weight: str, w_min: float) -> str:
+    """Region threshold, stating the norm used."""
+    if weight == "delta":
+        return f"||Delta_aa||_F >= {1000 * w_min:g} meV"
+    return f"|m_a| >= {w_min:g} muB (Mulliken)"
+
+
+NORM_NOTE = ("max |Delta_ab| = largest matrix element of the vertex; "
+             "||Delta_aa||_F = Frobenius norm of the on-site block of atom a")
 
 
 def _spin_splitting(H) -> float:
@@ -189,12 +210,14 @@ def _max_abs(D) -> float:
 
 
 def _report_vertices(region_text: str, vertex_sets: dict, labels=("i", "j")) -> None:
-    """Vertices of every method: orbitals, max |Delta|, overlap."""
+    """Vertices of every method: orbitals, max |Delta_ab| (largest element), overlap."""
     _section("Vertices")
     print(f"{'Region:':26s}{region_text}")
+    print(f"{'Norms:':26s}{NORM_NOTE}")
     for name, (Ds, os_) in vertex_sets.items():
         for k, (D, o) in enumerate(zip(Ds, os_)):
-            print(f"{name + ' ' + labels[k] + ':':26s}{len(o):5d} orbitals, max |Delta| {_max_abs(D):.4f} eV")
+            print(f"{name + ' ' + labels[k] + ':':26s}{len(o):5d} orbitals, "
+                  f"max |Delta_ab| {_max_abs(D):.4f} eV")
         print(f"{name + ' overlap:':26s}{np.intersect1d(os_[0], os_[1]).size:5d} orbitals")
 
 
@@ -304,7 +327,7 @@ def _report_defect_electrodes(entries, tails: dict, tol: float, overlap_tol: flo
                 print(f"  {side} supercell end:".ljust(26) + _fmt(e))
                 print(f"{'':26s}{e['n_atoms']} atoms, {e['n_outside']} outside the device, "
                       f"geometry mismatch {e['mismatch']:.4f} Ang")
-        print("Vertex splitting on electrode orbitals")
+        print("Vertex splitting on electrode orbitals (max |Delta_ab|)")
         for name, vals in tails.items():
             print(f"  {name}:".ljust(26) + ", ".join(f"{'ij'[k]} {1000 * v:.3f} meV" for k, v in enumerate(vals)))
     msgs = []
@@ -376,7 +399,7 @@ def _report_electrode_regions(results: dict, tails: dict, tol: float, overlap_to
                   f"R={res['right']['n_orbitals']})")
             for side in ("left", "right"):
                 print(f"  {side}:".ljust(26) + _fmt(res[side]))
-        print("Vertex splitting on electrode orbitals")
+        print("Vertex splitting on electrode orbitals (max |Delta_ab|)")
         for name, vals in tails.items():
             print(f"  {name}:".ljust(26) + ", ".join(f"{'ij'[k]} {1000 * v:.3f} meV" for k, v in enumerate(vals)))
         if note:
@@ -824,8 +847,7 @@ class PristineTiled(_BuilderPlotMixin):
         if self.region == "square":
             return f"square (half-side = {self.radius:.2f} Ang)"
         if self.region == "disjoint":
-            unit = "eV" if self.weight == "delta" else "muB"
-            return f"disjoint ({self.assign}, weight {self.weight} >= {self.w_min:g} {unit})"
+            return f"disjoint ({self.assign}, {_weight_text(self.weight, self.w_min)})"
         return self.region + (f" (R = {self.radius:.2f} Ang)" if self.region == "radius" else "")
 
     # -- disjoint regions ----------------------------------------------------------
@@ -991,7 +1013,7 @@ class PristineTiled(_BuilderPlotMixin):
         dist, adist = _distances(H.geometry, anchors, resolved)
         nl = HamL.no
         info = dict(layout=tuple(lay.values()), n_dist=self.n_dist, downfold=self.downfold,
-                    built_method=method, region_text=self._region_text())
+                    built_method=method, region_text=self._region_text(), basis=self.basis)
         # Supercell-end check of the single-defect files
         host_mats, S_host = _R0_blocks(H)
         cell_length = float(np.linalg.norm(self.H0.cell[self.axis]))
@@ -1019,6 +1041,7 @@ class PristineTiled(_BuilderPlotMixin):
         if not self.verbose:          # warnings also without the report
             _report_defect_electrodes(entries, tails, self.ends_tol, self.overlap_tol, verbose=False)
         if self.verbose:
+            _banner("PristineTiled", method)
             self._report_host(lay, H, anchors, dist, adist, dev.left_orbs, dev.right_orbs)
             _report_defect_electrodes(entries, tails, self.ends_tol, self.overlap_tol)
             _report_vertices(self._region_text(), {"rkky": (Deltas, orbs)})
@@ -1026,7 +1049,6 @@ class PristineTiled(_BuilderPlotMixin):
             if self.downfold:
                 self._report_downfold([s.label for s in self.specs], data)
             _close()
-            print(dev.summary(), flush=True)
         self.built = dev
         return dev
 
@@ -1041,24 +1063,34 @@ class Superposition(PristineTiled):
     ----------------------------------------------------------
     embed_radius : Angstrom around each anchor where V and Delta are embedded;
                    None -> the whole single-defect supercell.
-    align        : 'far'  -> shift each defect Hamiltonian so that atoms far
-                             from the defect match the host on-site energies;
+    align        : energy alignment H -> H + delta*S of each single-defect file
+                   (least-squares fit of the on-site energies to the host):
+                   'ends' (default) fit on the carbons of the two END CELLS of the
+                          single-defect supercell (one electrode length, n_tile
+                          pristine cells, at each end along the transport axis):
+                          the parts that face the electrodes, so the defect
+                          Hamiltonian is matched to the electrode level;
+                   'far'  (testing) fit on the carbons beyond align_radius from
+                          the anchor (None -> farthest half of the mapped carbons);
                    'none' or a float (eV) -> manual shift.
-    align_radius : atoms beyond this distance from the anchor are used by
-                   align='far'; None -> farthest half of the mapped atoms.
+    align_radius : distance used by align='far' only.
     delta_scale  : multiplies every Delta (device and vertices); 1e-3 gives
                    the weak-coupling limit (LKAG -> RKKY check).
     region, radius, atom_mask, assign, weight, w_min : vertex region (see
                    PristineTiled; 'disjoint' by default). Regions must lie inside the
                    embedding and may not overlap.
-    vertices     : vertices of 'liechtenstein_sup':
-                   'own'    (default) OWN splitting of each single-defect file:
-                            each defect's spin cloud rotates rigidly with its
-                            moment (cloud model);
-                   'region' TOTAL splitting of the superposed device inside each
-                            region (both defects), as in a two-defect DFT
-                            device (region model).
-                   'rkky_sup' always uses the OWN splitting (perturbative).
+    vertices     : vertices of 'rkky_sup' and 'liechtenstein_sup':
+                   'region' (default) TOTAL splitting Delta_i + Delta_j of the
+                            superposed device inside each (disjoint) region.
+                            The regions partition the total exchange field and
+                            the force theorem rotates each region's field
+                            rigidly, as for a two-defect DFT device; the
+                            partner's tail inside a region rotates with that
+                            region. liechtenstein_sup -> rkky_sup in the
+                            weak-coupling limit (delta_scale -> 0).
+                   'own'    (testing) OWN splitting of each single-defect file:
+                            the partner's tail inside a region is left fixed
+                            (cloud model, first order in each Delta).
     ends_tol, overlap_tol : warning thresholds of the supercell-end and
                    electrode-region checks (see PristineTiled).
                    NOTE: this explicit builder solves with calculate_exchange,
@@ -1072,9 +1104,9 @@ class Superposition(PristineTiled):
     methods = ("rkky_sup", "liechtenstein_sup")
 
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
-                 embed_radius: Optional[float] = None, align="far",
+                 embed_radius: Optional[float] = None, align="ends",
                  align_radius: Optional[float] = None, delta_scale: float = 1.0,
-                 align_warn: float = 0.01, vertices: str = "own", **kwargs):
+                 align_warn: float = 0.01, vertices: str = "region", **kwargs):
         super().__init__(H0, defects, n_dist, basis=basis, **kwargs)
         self.embed_radius = embed_radius
         self.align, self.align_radius = align, align_radius
@@ -1252,11 +1284,27 @@ class Superposition(PristineTiled):
         heavy = np.array([a for a in d["mapped"] if g.atoms.Z[a] == 6], dtype=int)
         if not len(heavy):
             raise ValueError(f"{d['spec'].label}: no mapped carbon atoms for alignment")
-        rad = (np.median(d["dist"][heavy]) if self.align_radius is None
-               else self.align_radius)
-        far = heavy[d["dist"][heavy] >= rad]
-        if len(far) < 2:
-            raise ValueError(f"{d['spec'].label}: too few atoms beyond align_radius")
+        mode = str(self.align).lower()
+        if mode == "ends":
+            # end cells of the supercell: one electrode length at each end
+            a = np.asarray(g.cell[self.axis], dtype=float)
+            a /= np.linalg.norm(a)
+            proj = g.xyz @ a
+            hv = np.isin(g.atoms.Z, (5, 6, 7, 8, 9))
+            lo, hi = proj[hv].min(), proj[hv].max()
+            rad = self.n_tile * float(np.linalg.norm(self.H0.cell[self.axis]))
+            far = heavy[(proj[heavy] < lo + rad - 1e-6) | (proj[heavy] > hi - rad + 1e-6)]
+            if len(far) < 2:
+                raise ValueError(f"{d['spec'].label}: the end cells of the supercell are not "
+                                 "mapped onto the device; use align='far' or a manual shift")
+        elif mode == "far":
+            rad = (np.median(d["dist"][heavy]) if self.align_radius is None
+                   else self.align_radius)
+            far = heavy[d["dist"][heavy] >= rad]
+            if len(far) < 2:
+                raise ValueError(f"{d['spec'].label}: too few atoms beyond align_radius")
+        else:
+            raise ValueError("align must be 'ends', 'far', 'none' or a float (eV)")
         orbs = np.concatenate([g.a2o(a, all=True) for a in far])
         h_def = 0.5 * (H_mats[0].diagonal() + H_mats[1].diagonal())[orbs]
         s_def = (S_def.diagonal()[orbs] if S_def is not None else np.ones(len(orbs)))
@@ -1264,11 +1312,11 @@ class Superposition(PristineTiled):
         delta = h_ref - h_def
         shift = float(np.vdot(s_def, delta).real / np.vdot(s_def, s_def).real)
         rms = float(np.sqrt(np.mean((delta - shift * s_def) ** 2)))
-        d["align_stats"] = dict(n_far=len(far), radius=float(rad),
+        d["align_stats"] = dict(mode=mode, n_far=len(far), radius=float(rad),
                                 max_residual=float(np.max(np.abs(delta - shift * s_def))))
         if rms > self.align_warn:
             warnings.warn(f"{d['spec'].label}: alignment residual {rms * 1000:.1f} meV; "
-                          "far region of the defect supercell is not pristine-like")
+                          "alignment region of the defect supercell is not pristine-like")
         return shift, rms
 
     def _ends_of(self, d, H_mats, S_def, shift, host_mats, S_host, host_geom) -> dict:
@@ -1283,13 +1331,22 @@ class Superposition(PristineTiled):
                               adatom_mode, tails=None) -> None:
         """Alignment, mapping, embedding and spin polarization of the superposition."""
         _section("Single-defect energy alignment")
-        if str(self.align).lower() != "far":
-            print(f"Alignment:          {self.align} (no fit)")
+        mode = str(self.align).lower()
+        if mode == "ends":
+            print(f"Alignment:          H -> H + delta*S, fit on the carbons of the supercell end cells "
+                  f"({self.n_tile} pristine cell(s) at each end, facing the electrodes)")
+        elif mode == "far":
+            print("Alignment:          H -> H + delta*S, fit on the carbons far from the anchor (testing)")
+        else:
+            print(f"Alignment:          {self.align} (manual, no fit)")
         for k, (d, sh, rms) in enumerate(zip(data, shifts, rmss)):
             st = d.get("align_stats")
-            print(f"Defect {'ij'[k]} ({d['r'].label}):".ljust(20) + f"shift {sh:+.6f} eV"
-                  + (f", RMS residual {1000 * rms:.3f} meV, max {1000 * st['max_residual']:.3f} meV "
-                     f"({st['n_far']} carbons beyond {st['radius']:.2f} Ang)" if st else ""))
+            where = ("" if not st else
+                     f" ({st['n_far']} carbons within {st['radius']:.2f} Ang of the ends)" if st["mode"] == "ends"
+                     else f" ({st['n_far']} carbons beyond {st['radius']:.2f} Ang)")
+            print(f"Defect {'ij'[k]} ({d['r'].label}):".ljust(20) + f"delta {sh:+.6f} eV"
+                  + (f", RMS residual {1000 * rms:.3f} meV, max {1000 * st['max_residual']:.3f} meV"
+                     + where if st else ""))
 
         _section("Mapping onto the host")
         for k, d in enumerate(data):
@@ -1308,7 +1365,7 @@ class Superposition(PristineTiled):
         print(f"Overlap of the two embeddings: {embed_overlap} orbitals (perturbations added there)")
 
         _section("Spin polarization")
-        print(f"Pristine host / electrodes, max |Hup-Hdn|: {1000 * self.h0_splitting:.3f} meV")
+        print(f"Pristine host:      max |Hup-Hdn| {1000 * self.h0_splitting:.3f} meV (largest element)")
         for k, (d, mx) in enumerate(zip(data, max_deltas)):
             print(f"Defect {'ij'[k]} ({d['r'].label}):".ljust(20) + f"max |Hup-Hdn| {1000 * mx:.3f} meV "
                   f"in its single-defect file (delta_scale {self.delta_scale:g})")
@@ -1440,10 +1497,10 @@ class Superposition(PristineTiled):
                              "increase N_buffer/N_imp or set embed_radius")
 
         Hs = 0.5 * self.delta_scale * diff_sum
-        # liechtenstein vertices: TOTAL spin splitting of the superposed device inside
-        # each vertex region (includes the tail of the other defect), like Delta of
-        # a two-defect DFT device. rkky_nm vertices: OWN splitting of each
-        # single-defect calculation (Deltas_own), the perturbative definition.
+        # vertices='region': TOTAL spin splitting of the superposed device inside each
+        # vertex region (includes the tail of the other defect), like Delta of a
+        # two-defect DFT device. vertices='own': OWN splitting of each single-defect
+        # calculation (Deltas_own), kept for testing.
         D_total = (self.delta_scale * diff_sum).tocsr()
         for o in orbs:
             D_loc = D_total[o][:, o].tocsr()
@@ -1458,8 +1515,8 @@ class Superposition(PristineTiled):
         resolved = tuple(d["r"] for d in data)
         dist, adist = _distances(geom, anchors, resolved)
         # Deltas: total splitting in each region; Deltas_own: own single-defect splitting
-        vertex_sets = {"rkky_sup": (Deltas_own, orbs),
-                       "liechtenstein_sup": (Deltas_own if self.vertices == "own" else Deltas, orbs)}
+        chosen = (Deltas_own if self.vertices == "own" else Deltas, orbs)
+        vertex_sets = {"rkky_sup": chosen, "liechtenstein_sup": chosen}
         dev = Device(self.kind, self.methods, H_sp, HamL, HamR, *_semi(self.axis),
                      left_orbs, right_orbs, resolved, tuple(anchors),
                      *vertex_sets[method], dist, adist, H_nm=H_nm,
@@ -1470,22 +1527,22 @@ class Superposition(PristineTiled):
                                delta_scale=self.delta_scale,
                                vertices=self.vertices,
                                region_moments_muB=moment_report, built_method=method,
-                               region_text=self._region_text()),
+                               region_text=self._region_text(), basis=self.basis),
                      nm_tol=self.nm_tol, vertex_sets=vertex_sets)
         tails = _vertex_tails({m: vertex_sets[m] for m in self.methods}, left_orbs, right_orbs)
         if not self.verbose:          # warnings also without the report
             _report_defect_electrodes([(d["r"].label, d["ends"]) for d in data], tails,
                                       self.ends_tol, self.overlap_tol, verbose=False)
         if self.verbose:
+            _banner("Superposition", method)
             self._report_host(lay, H_sp, anchors, dist, adist, left_orbs, right_orbs)
             self._report_superposition(
                 data, shifts, rmss, [d["max_delta"] for d in data], overlap,
                 "inserted (explicit H)", tails=tails)
-            _report_vertices(self._region_text() + f", liechtenstein_sup vertices='{self.vertices}'",
-                             {m: vertex_sets[m] for m in self.methods})
+            _report_vertices(self._region_text() + f"; vertices='{self.vertices}' (both methods)",
+                             {method: vertex_sets[method]})
             print("Mulliken moment per region:\n" + RG.format_moment_report(moment_report))
             _close()
-            print(dev.summary(), flush=True)
         self.built = dev
         return dev
 
@@ -1669,8 +1726,9 @@ class DFTDevice(_BuilderPlotMixin):
                      every device atom goes to the NEAREST defect centre and is kept if
                      its weight >= w_min; no distance cutoff), 'radius', 'square'
                      (xy half-side = radius) or 'atom_mask'; never overlapping.
-    weight, w_min : weight of region='disjoint': 'delta' (||H_up - H_dn|| of the
-                     FM device per atom, eV) or 'mulliken' (|m_a| of the FM device, muB).
+    weight, w_min : weight of region='disjoint': 'delta' (||Delta_aa||_F, Frobenius
+                     norm of the on-site block of H_up - H_dn of the FM device per
+                     atom, eV) or 'mulliken' (|m_a| of the FM device, muB).
     assign         : only 'nearest' (the own clouds are unknown in a two-defect device).
     single_region, single_radius, single_atom_mask : vertex region for
                      vertex_source='single' (single-defect files); default 'disjoint'
@@ -1780,7 +1838,7 @@ class DFTDevice(_BuilderPlotMixin):
         elec = HamL if HamL.spin.is_polarized else HamL.transform(spin="polarized")
         H_al, shift, info = JD.align_defect_to_electrodes(
             H_dev, elec, axis=self.axis, tol=self.align_tol,
-            max_offset_difference=self.max_offset_difference, verbose=self.verbose)
+            max_offset_difference=self.max_offset_difference, verbose=False)
         _check_open_axes(H_al, self.axis, label=label)
         H_al.set_nsc([1, 1, 1])
         return H_full, H_al, orig, shift, info
@@ -1812,7 +1870,7 @@ class DFTDevice(_BuilderPlotMixin):
             D, o, inf = map_single_defect_vertex(
                 one, device.H_nm, device.anchors[k], basis=self.basis, region=region,
                 radius=radius, atom_mask=atom_mask, tol=self.map_tol,
-                partner_atoms=defect_dev[1 - k], exclude_orbs=interfaces, verbose=verbose,
+                partner_atoms=defect_dev[1 - k], exclude_orbs=interfaces, verbose=False,
                 device_atoms=regions_dev[k], w_min=self.w_min)
             Deltas.append(D); orbs.append(o); infos.append(inf)
         RG.check_disjoint(orbs[0], orbs[1], "rkky_nm single-defect vertex")
@@ -1823,8 +1881,8 @@ class DFTDevice(_BuilderPlotMixin):
         """Voronoi (nearest centre) regions on the device atoms, with w_min.
 
         Atoms of the electrode interfaces (exclude_orbs) never belong to a vertex: the
-        lead self-energies sit there. The largest ||Delta|| dropped there is reported
-        and a warning is given above ends_tol (the device is then too short).
+        lead self-energies sit there. The largest ||Delta_aa||_F dropped there is kept
+        in self._dropped and reported (warning above ends_tol: the device is too short).
         """
         centres = np.array([np.asarray(geom.xyz[a]) + r.center_offset
                             for a, r in zip(anchors, (s.resolve() for s in self.specs))])
@@ -1832,11 +1890,7 @@ class DFTDevice(_BuilderPlotMixin):
         excl = np.unique(geom.o2a(np.asarray(exclude_orbs, dtype=int))) if len(exclude_orbs) else []
         if len(excl):
             if delta_weights is not None:
-                dropped = float(np.max(np.asarray(delta_weights)[excl]))
-                if dropped > self.ends_tol:
-                    warnings.warn(f"||Delta|| up to {1000 * dropped:.2f} meV on the electrode "
-                                  "interfaces is left out of the vertices; the device is too "
-                                  "short for this spin cloud")
+                self._dropped = float(np.max(np.asarray(delta_weights)[excl]))
             w[excl] = -1.0                              # below any w_min: never kept
         _, kept = RG.partition(geom.xyz, centres, w,
                                assign="nearest", w_min=self.w_min if w_min is None else w_min)
@@ -1859,6 +1913,7 @@ class DFTDevice(_BuilderPlotMixin):
 
         H_sp = H_nm = None
         info = info_nm = shift = nm_shift = orig = orig_nm = None
+        self._dropped = None
         if self.file is not None:
             H_full, H_sp, orig, shift, info = self._load(self.file, keep, HamL, "SP device")
             if not H_full.spin.is_polarized:
@@ -1893,7 +1948,7 @@ class DFTDevice(_BuilderPlotMixin):
                      info=dict(energy_shift_eV=None if shift is None else round(float(shift), 6),
                                nm_energy_shift_eV=None if nm_shift is None
                                else round(float(nm_shift), 6),
-                               original_atoms=orig),
+                               original_atoms=orig, basis=self.basis),
                      nm_tol=self.nm_tol)
 
         moment_report = None
@@ -1960,26 +2015,80 @@ class DFTDevice(_BuilderPlotMixin):
         dev.info["electrode_regions_meV"] = {
             name: {side: (round(1000 * r[side]["spin"], 3), round(1000 * r[side]["dH"], 3))
                    for side in ("left", "right")} for name, r in electrode.items()}
+        dropped_msg = []
+        if self._dropped is not None:
+            dev.info["interface_delta_dropped_meV"] = round(1000 * self._dropped, 3)
+            if self._dropped > self.ends_tol:
+                dropped_msg = [f"||Delta_aa||_F up to {1000 * self._dropped:.2f} meV on the electrode "
+                               "interface atoms is left out of the vertices; the device is too "
+                               "short for this spin cloud"]
+        if self.verbose:
+            _banner("DFTDevice", method)
+            self._report_device(H_sp, H_nm, info, info_nm, anchors, dist, adist, dev)
         _report_electrode_regions(electrode, tails, self.ends_tol, self.overlap_tol,
                                   verbose=self.verbose)
         if self.verbose:
-            region = self.region + (f" (R = {self.radius:.2f} Ang)" if self.region == "radius"
-                                    else f" (half-side = {self.radius:.2f} Ang)" if self.region == "square"
-                                    else "")
+            if self.region == "disjoint":
+                region = f"disjoint (nearest, {_weight_text(self.weight, self.w_min)})"
+            else:
+                region = self.region + (f" (R = {self.radius:.2f} Ang)" if self.region == "radius"
+                                        else f" (half-side = {self.radius:.2f} Ang)" if self.region == "square"
+                                        else "")
             if "rkky_nm" in dev.vertex_sets and self.vertex_source == "single":
                 region += (f"; rkky_nm from single-defect files, region {self.single_region}"
                            + (f" (R = {self.single_radius:.2f} Ang)" if self.single_region == "radius" else ""))
             elif "rkky_nm" in dev.vertex_sets:
                 region += "; rkky_nm uses the FM vertices"
-            _report_vertices(region, dev.vertex_sets)
+            _report_vertices(region, {method: dev.vertex_sets[method]})
+            if self._dropped is not None:
+                print(f"{'Interface atoms:':26s}excluded from the vertices, largest ||Delta_aa||_F "
+                      f"{1000 * self._dropped:.3f} meV")
+            for line in dev.info.get("single_vertices", ()):
+                print(f"{'Single-defect vertex:':26s}{line}")
             if moment_report is not None:
                 print("Mulliken moment per region:\n" + RG.format_moment_report(moment_report))
             if "liechtenstein_unavailable" in dev.info:
                 print("liechtenstein:      not offered (" + dev.info["liechtenstein_unavailable"][:60] + "...)")
+        _warn(dropped_msg, self.verbose)
+        if self.verbose:
             _close()
-            print(dev.summary(), flush=True)
         self.built = dev
         return dev
+
+    def _report_device(self, H_sp, H_nm, info, info_nm, anchors, dist, adist, dev) -> None:
+        """Pristine electrodes, the DFT device(s), their energy alignment, defect placement."""
+        _section("Pristine host")
+        print(f"Cell:               {self.H0.na} atoms, {self.H0.no} orbitals (basis {self.basis})")
+        nsc = self.H0.tile(self.n_tile, self.axis).nsc[self.axis]
+        print(f"Electrode tiling:   {self.n_tile} cell(s), nsc along transport: {nsc}")
+
+        _section("DFT device")
+        for name, f, H in (("FM device", self.file, H_sp), ("NM device", self.nm_file, H_nm)):
+            if H is not None:
+                print(f"{name + ':':20s}{f}")
+                print(f"{'':20s}{H.na} atoms, {H.no} orbitals (basis {self.basis}), "
+                      f"spin {'polarized' if H.spin.is_polarized else 'unpolarized'}")
+        print(f"Interface orbitals: L={len(dev.left_orbs)}, R={len(dev.right_orbs)}")
+
+        _section("Device energy alignment")
+        print("Alignment:          H -> H + delta*S, one common shift fitted on the device cells "
+              "coupled to the electrodes")
+        for name, inf in (("FM device", info if H_sp is not None else None),
+                          ("NM device", info_nm)):
+            if inf is None:
+                continue
+            print(f"{name + ':':20s}delta {inf['dev_eshift']:+.6f} eV (left {inf['shift_left']:+.6f}, "
+                  f"right {inf['shift_right']:+.6f}; difference "
+                  f"{1000 * abs(inf['shift_left'] - inf['shift_right']):.3f} meV)")
+            print(f"{'':20s}on-site RMS residual left {1000 * inf['rms_onsite_left']:.3f} / right "
+                  f"{1000 * inf['rms_onsite_right']:.3f} meV, geometry mismatch left "
+                  f"{inf['geometry_left']:.4f} / right {inf['geometry_right']:.4f} Ang")
+
+        _section("Defect placement")
+        for k, (r, a) in enumerate(zip(dev.defects, anchors)):
+            print(f"Defect {'ij'[k]}:           {r.label} ({r.kind}), anchor {r.anchor} in the device "
+                  f"file -> device atom {a}")
+        print(f"Distance:           {adist:.3f} Ang (anchors), {dist:.3f} Ang (centers)")
 
 
 # ===========================================================================

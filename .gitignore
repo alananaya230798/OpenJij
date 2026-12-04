@@ -1,3 +1,8 @@
+# Keep Hamiltonians and basis information
+!*.HSX
+!*.TSHS
+!*.ion.nc
+
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
@@ -9,19 +14,40 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-*.out
 *.err
 *.log
 # Simulation and post-processing outputs: refine these rules once formats are known.
 *.TBT.nc
-*.nc
 *.npz
 *.ipynb_checkpoints
 *.ipynb
 *.sh
+*.TBGF
+*.TSDE
+*.DM
+*.npy
+*.DOS
+*.PDOS
+*.VH
+*.grid.nc
+*.TSGF
+*.PDOS.xml
+*.ANI
+*.EIG
+*.BONDS
+*.WFSX
+*.WFS
+*.RHO
+*.VH
+*.VT
 
-#Examples
-Examples
-Logs
+#Folsers
+tutorial1_runs/
+Old_Tutorials/
+Examples/
+Self_Energies/
+geom_opt/
+
+#python scripts
 RKKY_calc_2B.py
 RKKY_calc_Hadatom.py

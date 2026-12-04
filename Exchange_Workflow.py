@@ -149,7 +149,7 @@ def _default_results_name(method, defect_i, defect_j, n_dist, downfold, region, 
         name += f"_Sq{radius:.2f}"
     elif region == "disjoint":
         name += f"_disjoint"
-    if method == "liechtenstein_sup":
+    if method in ("rkky_sup", "liechtenstein_sup"):
         name += f"_{vertices}"
     if method == "rkky_nm" and vertex_source == "single":
         name += "_single"
@@ -205,7 +205,7 @@ def check_contour_temperature(contour_T, files, mode: str = "error", tol: float 
             raise ValueError(msg)
         warnings.warn(msg)
     elif report:
-        say(f"Contour temperature {float(contour_T):g} K matches the DFT files "
+        say(f"{'Temperature:':20s}contour {float(contour_T):g} K matches the DFT files "
             f"({', '.join(sorted({f'{t:g} K' for t in report.values() if t is not None})) or 'unset'})")
     return report
 
@@ -301,7 +301,8 @@ class ExchangeRun:
     def vertices(self):
         """(Deltas, orbs) used by this run (static part for the Dyson methods)."""
         if self.config["builder"] == "SuperpositionDyson":
-            total = self.method == "liechtenstein_sup" and self.config["vertices"] == "region"
+            total = (self.method in ("rkky_sup", "liechtenstein_sup")
+                     and self.config["vertices"] == "region")
             static = self.obj.vertex_total if total else self.obj.vertex_own
             return [sps.csr_matrix(D) for D in static], list(self.obj.orbs)
         return self.obj.vertices(self.method)
@@ -327,7 +328,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                  N_imp: Optional[int] = None, N_buffer: int = 1,
                  adatom_species: str = "H", defect_type: str = "adatom", Z=5,
                  downfold: bool = False, region: Optional[str] = None, radius: float = 7.5,
-                 vertices: str = "own", vertex_source: Optional[str] = None,
+                 vertices: str = "region", vertex_source: Optional[str] = None,
                  vertex_downfold: str = "linear", prefactor: Optional[float] = None,
                  align: str = "vb", nk=(1, 0, 0), lead_eta: float = 1e-5,
                  self_energy_mode: str = "compute", orbital_resolved: bool = True,
@@ -380,7 +381,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                       in the two-defect tests). 1e-2 eV is not recommended.
     mulliken_column : spin column of read_charge('mulliken') in siesta.out; without an
                       output file the moments come from the density matrix.
-    vertices        : liechtenstein_sup: 'own' (default) or 'region'
+    vertices        : rkky_sup / liechtenstein_sup: 'region' (default, total Delta in
+                      each disjoint region) or 'own' (own single-defect Delta; testing)
     vertex_source   : rkky_nm: 'fm' (default) or 'single'
     vertex_downfold : rkky_sup with downfold: 'linear' (default) or 'full'
     prefactor       : default from DEFAULT_PREFACTOR
@@ -475,6 +477,10 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     if vertex_source is None and method == "rkky_nm":
         vertex_source = "fm"
 
+    def close_setup():
+        if verbose and rank == 0:
+            JD.report_close()
+
     def prepare():
         """Steps 1-4 (rank 0): inputs and contour; the built device from the cache
         (no DFT file read) or from pruning, defect specs and the builder."""
@@ -483,7 +489,11 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         system_name = data.get("system_name", "GNR")
         # 1. contour
         contour = _read_contour(cc_file)
-        say(f"Contour: {len(contour['En'])} energies, mu = {contour['mu']} eV, T = {contour['T']} K")
+        if verbose and rank == 0:
+            JD.report_section("Run setup")
+        say(f"{'Method:':20s}{method} (builder {builder_name}"
+            + (f", reference {reference}" if reference != "FM" else "") + ")")
+        say(f"{'Contour:':20s}{len(contour['En'])} energies, mu = {contour['mu']} eV, T = {contour['T']} K")
         if "PRISTINE_FILE" not in data:
             raise ValueError("The input file must define PRISTINE_FILE (pristine electrode)")
         folder_ = Path(folder) if folder is not None else Path(f"H_{system_name}_{basis}_{method}")
@@ -543,6 +553,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                                   Z=Z, region=region, weight=region_weight, w_min=region_wmin,
                                   mulliken_column=mulliken_column, kgrid=kgrid, vertex=vertex,
                                   verbose=verbose)
+            close_setup()
             obj = builder.build(method)
             H_0 = None
             return dict(common, obj=obj, H_0=H_0, eshift=None, specs=(), builder=builder,
@@ -550,12 +561,15 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         if cache_static and not force_rebuild:
             cached = load_build(cache_dir(folder_, name_), key, verbose=verbose)
             if cached is not None:
+                close_setup()
                 return dict(common, obj=cached["obj"], H_0=cached["H_0"], eshift=cached["eshift"],
                             specs=cached["specs"], builder=None, from_cache=True)
 
         # 2. pristine Hamiltonian -> H_0 and electrodes
-        H_0, H_0_DFT, eshift = JD.prune_ham(data["PRISTINE_FILE"], basis=basis, align=align)
-        say(f"Pristine cell: {H_0.na} atoms, {H_0.no} orbitals (basis {basis}, align {align})")
+        H_0, H_0_DFT, eshift = JD.prune_ham(data["PRISTINE_FILE"], basis=basis, align=align,
+                                            verbose=False)
+        say(f"{'Pristine cell:':20s}{H_0.na} atoms, {H_0.no} orbitals (basis {basis}), "
+            f"band alignment '{align}': shift {eshift:+.6f} eV")
 
         # 3. defect specs: a file (detected automatically) or explicit indices (dict)
         def spec(label):
@@ -590,11 +604,12 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                                 single_defects=specs or None, region=region, radius=radius,
                                 single_region=region,
                                 **extra)
+        close_setup()
         obj = builder.build(method)
         if cache_static:
             path = save_build(cache_dir(folder_, name_), key,
                               dict(obj=obj, H_0=H_0, eshift=eshift, specs=specs), method, save_deltas)
-            say(f"[build cache] built device saved to {path}", flush=True)
+            say(f"{'Build cache:':20s}built device saved to {path}", flush=True)
         return dict(common, obj=obj, H_0=H_0, eshift=eshift, specs=specs, builder=builder,
                     from_cache=False)
 
@@ -623,18 +638,18 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     results_dir = folder / results_name
     if rank == 0:
         folder.mkdir(parents=True, exist_ok=True)
+    header = [("Builder", builder_name), ("Basis", basis)]
     if parallel:
         comm.Barrier()
         threads = limit_blas_threads(comm, blas_threads)
-        say(f"BLAS threads per rank: {threads}")
+        header.append(("BLAS threads", f"{threads} per rank, {comm.Get_size()} ranks"))
 
     # 5. exchange (contour energies shared by all ranks)
-    say(f"Computing {method} with {builder_name} on {comm.Get_size() if parallel else 1} rank(s) ...")
     # calculate_exchange writes the results itself when it caches self-energies or runs with MPI
     cached = (builder_name not in ("SuperpositionDyson", "PeriodicDFT")
               and (self_energy_mode != "compute" or parallel))
     if reference == "AFM":
-        say("AFM reference: prefactor sign flipped, J = (E_FM - E_AFM)/2 for a Heisenberg pair")
+        header.append(("Reference", "AFM (prefactor sign flipped: J = (E_FM - E_AFM)/2)"))
     if builder_name == "PeriodicDFT":
         if dos_energies is not None:
             raise ValueError("dos_energies is not available with periodic=True")
@@ -642,7 +657,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             obj, contour["En"], contour["weights"], prefactor=prefactor_eff,
             time_reversal=time_reversal, orbital_resolved=orbital_resolved,
             orbital_kernel="none" if orbital_kernel == "none" else "classes",
-            comm=comm if parallel else None, verbose=verbose)
+            comm=comm if parallel else None, verbose=verbose, header=header)
     elif builder_name == "SuperpositionDyson":
         result = calculate_exchange_dyson(
             obj, method, contour["En"], contour["weights"], prefactor=prefactor_eff,
@@ -650,12 +665,14 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             orbital_resolved=orbital_resolved, verbose=verbose,
             comm=comm if parallel else None, solver=solver, orbital_kernel=orbital_kernel,
             self_energy_mode=self_energy_mode,
-            calculation_folder=folder if self_energy_mode != "compute" else None)
+            calculation_folder=folder if self_energy_mode != "compute" else None,
+            header=header)
     else:
         result = JD.calculate_exchange(
             **obj.exchange_kwargs(method), prefactor=prefactor_eff, energies=contour["En"],
             contour_weights=contour["weights"], nk=nk, lead_eta=lead_eta,
-            orbital_resolved=orbital_resolved, orbital_kernel=orbital_kernel, verbose=False,
+            orbital_resolved=orbital_resolved, orbital_kernel=orbital_kernel, verbose=verbose,
+            header=header,
             self_energy_mode=self_energy_mode,
             calculation_folder=folder if cached else None,
             results_name=results_name if cached else None,
@@ -668,7 +685,6 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                             orbitals=dos_orbitals, comm=comm if parallel else None, solver=solver)
     if rank != 0:
         return None
-    say(f"J = {result.J_meV:.6f} meV")
 
     files = data["DEFECT_FILES"]
     config = dict(method=method, builder=builder_name, basis=basis, n_dist=n_dist,
