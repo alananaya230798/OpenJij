@@ -1,0 +1,14 @@
+# OpenJij input: LKAG on the periodic two-defect DFT cell (k points, no electrodes);
+# compare with TB2J in tutorials/3_benchmark_tb2j.ipynb
+system_name     GNR
+pristine_file   ../DFT_Files/H_adatom/Elec/Elec/siesta/siesta.fdf
+%block device_files
+  FM   ../DFT_Files/H_adatom/J_{defect_i}/n{n_dist}/{defect_j}/FM/siesta_FM.fdf
+%endblock device_files
+cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
+method          liechtenstein
+periodic        true
+pairs           H0-H1
+n_dist          3
+basis           pz+dpi+dz2[5]
+folder          ../results/periodic

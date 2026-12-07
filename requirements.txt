@@ -1,0 +1,8 @@
+# OpenJij (tested versions in comments)
+numpy          # 2.5
+scipy          # 1.16
+sisl           # 0.20
+matplotlib     # 3.11
+# optional
+# mpi4py       # 4.1  (parallel contour: mpirun -np N python openjij_run.py input.in)
+# TB2J         # 0.9.22 with HamiltonIO 0.3.8 (benchmark, oj_periodic.tb2j_from_run)

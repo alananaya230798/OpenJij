@@ -1,22 +1,36 @@
-"""Minimal disk/MPI helpers for J_dependencies.py.
-TBTGF uses bulk B(z)=z*S-H-Sigma, not the raw self-energy Sigma.
-This module writes both spin channels, regardless of which one exchange uses.
+"""oj_parallel - OpenJij module 3: MPI helpers and caches.
+
+  MPI           mpi_comm, limit_blas_threads (BLAS threads per rank); the contour
+                energies (and k points) are distributed over the ranks by the kernels
+  Lead cache    write_electrode_tbtgf / TBTGFProvider: electrode self-energies written once
+                per contour (and k) and read back (self_energy_mode 'compute+write'/'read'),
+                prepare_lead_cache / check_lead_cache decide when a cache may be reused
+  Build cache   build_key / load_build / save_build: load-first cache of built devices
+                (key: settings, fingerprints of the input files, source of the builders)
+  Run folders   prepare_calculation_folder, save/load of vertices and downfolding data
+Writes are atomic (temporary file + rename), so interrupted MPI runs never leave
+half-written files.
 """
-from pathlib import Path
+from __future__ import annotations
 import hashlib
 import json
-import os
 import numpy as np
+import os
+import pickle
+from pathlib import Path
 from scipy import sparse
-import warnings
+from typing import Optional
 
+
+# ============================================================================
+# MPI helpers and electrode self-energy files (TBTGF)
+# ============================================================================
 def mpi_comm(enabled=False):
     if not enabled:
         return None, 0, 1
     from mpi4py import MPI
     comm = MPI.COMM_WORLD
     return comm, comm.Get_rank(), comm.Get_size()
-
 
 def _atomic_npy(path, array):
     path = Path(path)
@@ -25,14 +39,12 @@ def _atomic_npy(path, array):
         np.save(f, array, allow_pickle=False)
     os.replace(tmp, path)
 
-
 def _atomic_npz(path, **data):
     path = Path(path)
     tmp = path.with_name(path.name + f'.tmp.{os.getpid()}')
     with open(tmp, 'wb') as f:
         np.savez_compressed(f, **data)
     os.replace(tmp, path)
-
 
 def limit_blas_threads(comm=None, threads="auto"):
     """Limit the BLAS/OpenMP threads of this MPI rank (returns the number or a note).
@@ -63,7 +75,6 @@ def limit_blas_threads(comm=None, threads="auto"):
     threadpool_limits(limits=int(threads))
     return int(threads)
 
-
 def save_local_delta(filename, Delta, orbitals, **metadata):
     """Write a compact CSR Delta without object arrays/pickle."""
     path = Path(filename)
@@ -73,7 +84,6 @@ def save_local_delta(filename, Delta, orbitals, **metadata):
                 shape=np.asarray(D.shape), orb_idx=np.asarray(orbitals, dtype=np.int64),
                 **metadata)
 
-
 def load_local_delta(filename):
     """Return (compact CSR Delta, global orbital indices) without pickle."""
     with np.load(filename, allow_pickle=False) as f:
@@ -82,13 +92,11 @@ def load_local_delta(filename):
         idx = f['orb_idx'].copy()
     return D, idx
 
-
 def _hash_array(hasher, arr):
     arr = np.ascontiguousarray(arr)
     hasher.update(str(arr.dtype).encode())
     hasher.update(str(arr.shape).encode())
     hasher.update(memoryview(arr).cast('B'))
-
 
 def _fingerprint_hamiltonian(H):
     """Cheap matrix-based fingerprint for cache mismatch detection."""
@@ -113,7 +121,6 @@ def _fingerprint_hamiltonian(H):
             _hash_array(h, a)
     return h.hexdigest()
 
-
 def _fingerprint_delta(D, idx):
     h = hashlib.sha256()
     D = sparse.csr_matrix(D)
@@ -121,13 +128,11 @@ def _fingerprint_delta(D, idx):
         _hash_array(h, x)
     return h.hexdigest()
 
-
 def _k_counts(nk, axes):
     counts = [1, 1, 1]
     for x, a in zip(nk, axes):
         counts['xyz'.index(a.lower())] = max(1, int(x))
     return counts
-
 
 def _orbital_interfaces(H_device, HamL, HamR, left_orbs, right_orbs):
     nl, nr = HamL.no, HamR.no
@@ -178,7 +183,7 @@ def _tbtgf_metadata(H_device, HamL, HamR, semi_L, semi_R,
 # Test change
 def _check_metadata(path, expected, allow_electrode_hash_mismatch=False):
     # NEW: only electrode caches may opt into the existing hash warning.
-    with open(path) as f: 
+    with open(path) as f:
         actual = json.load(f)
     different_keys = [ k for k in (actual.keys() | expected.keys()) if actual.get(k) != expected.get(k)]
     if not different_keys:
@@ -199,7 +204,6 @@ def _write_json(path, obj):
 def _scratch_name(tmp_dir, side, spin, ik, ie):
     return tmp_dir / f'{side}_S{spin}_K{ik:04d}_E{ie:08d}.npy'
 
-
 def _validate_tbtgf(path, E, kvals, n):
     import sisl
     with sisl.io.tbtgfSileTBtrans(str(path), 'r') as f:
@@ -210,7 +214,6 @@ def _validate_tbtgf(path, E, kvals, n):
                 or not np.allclose(es, E, rtol=0, atol=2e-8)
                 or not np.allclose(ks, kvals, rtol=0, atol=1e-10)):
             raise ValueError(f'{path}: energy/k-point grid differs')
-
 
 def write_electrode_tbtgf(folder, H_device, HamL, semi_L, HamR, semi_R,
                             energies, nk=(1, 0, 0), axes=('x', 'y', 'z'),
@@ -239,13 +242,12 @@ def write_electrode_tbtgf(folder, H_device, HamL, semi_L, HamR, semi_R,
     meta = _tbtgf_metadata(H_device, HamL, HamR, semi_L, semi_R,
                            E, kvals, kw, li, ri, lead_eta, mu)
     paths = (folder / 'Left.TBTGF', folder / 'Right.TBTGF')
-    manifest = folder / 'config.json'
     setup_error = None
     if rank == 0:
         try:
             folder.mkdir(parents=True, exist_ok=True)
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            from exchange_cache_policy import prepare_lead_cache
+
             prepare_lead_cache(folder, HamL, HamR, meta)
         except Exception as exc:
             setup_error = f'{type(exc).__name__}: {exc}'
@@ -347,7 +349,6 @@ def write_electrode_tbtgf(folder, H_device, HamL, semi_L, HamR, semi_R,
         comm.Barrier()
     return paths
 
-
 class TBTGFProvider:
     """Read raw electrode Sigma from TBTGF, indexed exactly by (ie,ik,spin)."""
     def __init__(self, folder, H_device, HamL, HamR, semi_L, semi_R,
@@ -361,7 +362,7 @@ class TBTGFProvider:
                                      left_orbs, right_orbs)
         expected = _tbtgf_metadata(H_device, HamL, HamR, semi_L, semi_R,
                                     E, self.k, k_weights, li, ri, lead_eta, mu)
-        from exchange_cache_policy import check_lead_cache
+
         check_lead_cache(folder, HamL, HamR, expected)
         self.files = [sisl.io.tbtgfSileTBtrans(str(folder / name), 'r')
                       for name in ('Left.TBTGF', 'Right.TBTGF')]
@@ -396,7 +397,6 @@ class TBTGFProvider:
         for f in self.files:
             f._close_gf()
 
-
 def _fingerprint_downfold(data, device_orbs):
     """Hash source downfolding blocks AND placement for cache compatibility."""
     if data is None:
@@ -412,12 +412,11 @@ def _fingerprint_downfold(data, device_orbs):
         _hash_array(h, np.asarray(a))
     return h.hexdigest()
 
-
 def prepare_calculation_folder(folder, H_refs, method, Di, oi, Dj, oj, E, W,
                                nk, axes, trs, spin_independent_leads,
                                orbital_resolved, prefactor, left_orbs, right_orbs,
                                lead_eta, semi_L, semi_R, rank=0, results_name="Results",
-                               downfold=False, hydrogen_i=None, hydrogen_j=None,
+                               downfold=False, adatom_i=None, adatom_j=None,
                                mapped_c_orbs_i=None, mapped_c_orbs_j=None):
     """Write Delta_i/j and run configuration once; reject incompatible reruns."""
     folder = Path(folder)
@@ -446,27 +445,27 @@ def prepare_calculation_folder(folder, H_refs, method, Di, oi, Dj, oj, E, W,
                 right_orbs=None if right_orbs is None else np.asarray(right_orbs).tolist(),
                 semi_L=semi_L, semi_R=semi_R, lead_eta=float(lead_eta),
                 downfold=bool(downfold),
-                hydrogen_i_sha256=_fingerprint_downfold(
-                    hydrogen_i, mapped_c_orbs_i),
-                hydrogen_j_sha256=_fingerprint_downfold(
-                    hydrogen_j, mapped_c_orbs_j))
+                adatom_i_sha256=_fingerprint_downfold(
+                    adatom_i, mapped_c_orbs_i),
+                adatom_j_sha256=_fingerprint_downfold(
+                    adatom_j, mapped_c_orbs_j))
 
     conf_path = results_folder / "config.json"
     contour = results_folder / "contour.npz"
 
-    from exchange_cache_policy import update_result_config
+
     update_result_config(conf_path, conf)
 
     if not contour.exists():
         _atomic_npz(contour, energies=E, contour_weights=W)
 
-
 def save_downfold_data(data, filename, source_id, H_idx,C_idx):
     """
-    Save hydrogen downfolding data independently of the device.
+    Save adatom downfolding data (any adatom species) independently of the device.
     source_id : identifier/path of the original DFT Hamiltonian
-    H_idx     : hydrogen atom index in that Hamiltonian
-    C_idx     : C atom index in that Hamiltonian
+    H_idx     : adatom index in that Hamiltonian (historical name; any species)
+    C_idx     : index of the host atom bonded to the adatom
+    The file keys keep their historical names (h_orbs, S_HH, Hu_HH, ...).
     """
     filename = Path(filename)
     filename.parent.mkdir(parents=True, exist_ok=True)
@@ -500,9 +499,8 @@ def save_downfold_data(data, filename, source_id, H_idx,C_idx):
         Hd_HH=data[1]["H_HH"],
     )
 
-
 def load_downfold_data(filename):
-    """Load data compatible with hydrogen_self_energy()."""
+    """Load data compatible with adatom_self_energy() (old name hydrogen_self_energy)."""
     with np.load(filename, allow_pickle=False) as f:
         data = {
             "source_id": str(f["source_id"].item()),
@@ -530,3 +528,300 @@ def load_downfold_data(filename):
             },
         }
     return data
+
+
+# ============================================================================
+# Lead-cache policy (when cached self-energies may be reused)
+# ============================================================================
+# Values in SIESTA units (Hamiltonian eV, geometry Angstrom).
+LEAD_H_ATOL = 1e-7
+
+LEAD_S_ATOL = 1e-9
+
+LEAD_XYZ_ATOL = 1e-7
+
+# These SHA values are sensitive to sparse representation, floating-point
+# arithmetic and device indices. They should not determine result-cache reuse.
+_VOLATILE_RESULT_FINGERPRINTS = frozenset({
+    "refs_sha256", "delta_i_sha256", "delta_j_sha256",
+    "hydrogen_i_sha256", "hydrogen_j_sha256",      # old names (configs written before)
+    "adatom_i_sha256", "adatom_j_sha256",
+})
+
+_LEAD_FINGERPRINTS = frozenset({"electrode_left_sha256", "electrode_right_sha256"})
+
+def _write_json_atomic(path, content):
+    path = Path(path)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(content, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _write_npz(path, data):
+    path = Path(path)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as stream:
+            np.savez_compressed(stream, **data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _diff_keys(previous, current, ignore=()):
+    return sorted(k for k in (previous.keys() | current.keys())
+                  if k not in ignore and previous.get(k) != current.get(k))
+
+def update_result_config(path, current):
+    """Allow regenerated current inputs without rejecting bitwise hash changes.
+
+    Unchanged science/numerical settings (energies, prefactor, orbitals, etc.)
+    are still required. The current fingerprints are written for traceability.
+    The results are recomputed each run, not loaded from this config.
+    """
+    path = Path(path)
+    if path.exists():
+        previous = json.loads(path.read_text())
+        diff = _diff_keys(previous, current, _VOLATILE_RESULT_FINGERPRINTS)
+        if diff:
+            raise ValueError(f"Incompatible result configuration: {path}. "
+                             f"Changed non-fingerprint parameters: {diff}. "
+                             "Choose a new results_name or archive the previous run.")
+    _write_json_atomic(path, current)
+
+def _csr_data(prefix, matrix, output):
+    m = sparse.csr_matrix(matrix, dtype=np.complex128)
+    m.sum_duplicates()
+    m.eliminate_zeros()
+    m.sort_indices()
+    output[f"{prefix}_shape"] = np.asarray(m.shape, dtype=np.int64)
+    output[f"{prefix}_data"] = np.asarray(m.data)
+    output[f"{prefix}_indices"] = np.asarray(m.indices, dtype=np.int64)
+    output[f"{prefix}_indptr"] = np.asarray(m.indptr, dtype=np.int64)
+
+def _unpack_csr(prefix, payload):
+    return sparse.csr_matrix((payload[f"{prefix}_data"],
+                              payload[f"{prefix}_indices"],
+                              payload[f"{prefix}_indptr"]),
+                             shape=tuple(payload[f"{prefix}_shape"]))
+
+def _lead_snapshot(left, right):
+    snapshot = {"snapshot_version": np.asarray(1, dtype=np.int64)}
+    for name, H in (("left", left), ("right", right)):
+        g = H.geometry
+        snapshot[f"{name}_nsc"] = np.asarray(H.nsc, dtype=np.int64)
+        snapshot[f"{name}_cell"] = np.asarray(H.cell, dtype=np.float64)
+        snapshot[f"{name}_xyz"] = np.asarray(g.xyz, dtype=np.float64)
+        snapshot[f"{name}_Z"] = np.asarray(g.atoms.Z, dtype=np.int64)
+        snapshot[f"{name}_firsto"] = np.asarray(g.firsto, dtype=np.int64)
+        snapshot[f"{name}_polarized"] = np.asarray(int(H.spin.is_polarized))
+        for ik, k in enumerate(((0., 0., 0.), (.137, .271, .193))):
+            for spin in ((0, 1) if H.spin.is_polarized else (0,)):
+                M = H.Hk(k=k, spin=spin, format="csr") if H.spin.is_polarized \
+                    else H.Hk(k=k, format="csr")
+                _csr_data(f"{name}_k{ik}_spin{spin}_H", M, snapshot)
+            _csr_data(f"{name}_k{ik}_S", H.Sk(k=k, format="csr"), snapshot)
+    return snapshot
+
+def _max_sparse_difference(a, b):
+    d = (a - b).tocsr()
+    d.eliminate_zeros()
+    return float(np.max(np.abs(d.data))) if d.nnz else 0.0
+
+def _compare_snapshots(previous, current):
+    if previous.keys() != current.keys():
+        return "electrode snapshot structure / spin channels changed"
+    for name in ("left", "right"):
+        for field in ("nsc", "Z", "firsto", "polarized"):
+            key = f"{name}_{field}"
+            if not np.array_equal(previous[key], current[key]):
+                return f"{key} changed"
+        for field in ("cell", "xyz"):
+            key = f"{name}_{field}"
+            a, b = previous[key], current[key]
+            if a.shape != b.shape or not np.allclose(a, b, rtol=0, atol=LEAD_XYZ_ATOL):
+                return f"{key} changed (beyond {LEAD_XYZ_ATOL:g} Angstrom)"
+        for ik in range(2):
+            for spin in ((0, 1) if current[f"{name}_polarized"].item() else (0,)):
+                key = f"{name}_k{ik}_spin{spin}_H"
+                diff = _max_sparse_difference(_unpack_csr(key, previous),
+                                              _unpack_csr(key, current))
+                if diff > LEAD_H_ATOL:
+                    return f"{key} differs by {diff:.3g} eV"
+            key = f"{name}_k{ik}_S"
+            diff = _max_sparse_difference(_unpack_csr(key, previous),
+                                          _unpack_csr(key, current))
+            if diff > LEAD_S_ATOL:
+                return f"{key} differs by {diff:.3g}"
+    return None
+
+def _read_snapshot(path):
+    with np.load(path, allow_pickle=False) as stream:
+        return {key: stream[key].copy() for key in stream.files}
+
+def _lead_compatibility(folder, left, right, expected):
+    folder = Path(folder)
+    meta_file = folder / "config.json"
+    snap_file = folder / "electrode_reference.npz"
+    if not meta_file.is_file() or not snap_file.is_file():
+        return "legacy or incomplete electrode cache (no numerical reference)"
+    previous_meta = json.loads(meta_file.read_text())
+    changed = _diff_keys(previous_meta, expected, _LEAD_FINGERPRINTS)
+    if changed:
+        return f"electrode calculation settings changed: {changed}"
+    try:
+        reference = _read_snapshot(snap_file)
+        current = _lead_snapshot(left, right)
+        return _compare_snapshots(reference, current)
+    except Exception as exc:
+        return f"cannot validate numerical electrode reference: {type(exc).__name__}: {exc}"
+
+def prepare_lead_cache(folder, left, right, expected):
+    """Called by rank 0 BEFORE the TBTGF 'already complete' shortcut.
+
+    Existing valid TBTGFs are reused with no warning on SHA drift; otherwise
+    all dependent self energies and scratch files are invalidated and rebuilt.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    has_existing = any((folder / f).exists() for f in
+                       ("config.json", "electrode_reference.npz", "Left.TBTGF", "Right.TBTGF"))
+    reason = _lead_compatibility(folder, left, right, expected) if has_existing else None
+    if reason:
+        print(f"[electrodes] {reason}; rebuilding cached self-energies", flush=True)
+        for filename in ("Left.TBTGF", "Right.TBTGF", "Left.TBTGF.tmp",
+                         "Right.TBTGF.tmp", "config.json", "electrode_reference.npz"):
+            (folder / filename).unlink(missing_ok=True)
+        scratch = folder / "TBTGF_tmp"
+        if scratch.is_dir():
+            for item in scratch.glob("*.npy"):
+                item.unlink()
+    # Safe to refresh metadata hashes after numerical equivalence confirmed.
+    _write_json_atomic(folder / "config.json", expected)
+    if not (folder / "electrode_reference.npz").is_file():
+        _write_npz(folder / "electrode_reference.npz", _lead_snapshot(left, right))
+
+def check_lead_cache(folder, left, right, expected):
+    """Called on each rank when READING TBTGF: fail closed if incompatible."""
+    reason = _lead_compatibility(folder, left, right, expected)
+    if reason:
+        raise ValueError(f"Incompatible TBTGF cache at {folder}: {reason}. "
+                         "Rerun with self_energy_mode='compute+write' to regenerate.")
+
+
+# ============================================================================
+# Build cache (load-first cache of built devices)
+# ============================================================================
+SCHEMA = 4
+
+# Modules whose source enters the cache key: a change in any of them rebuilds the devices.
+_SOURCES = ("oj_device", "oj_exchange", "oj_periodic")
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _atomic_json(path: Path, obj) -> None:
+    _atomic_bytes(path, (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode())
+
+def file_fingerprint(path) -> dict:
+    """Path, size and modification time of an input file (None values if missing)."""
+    p = Path(path)
+    try:
+        st = p.stat()
+        return {"path": str(p.resolve()), "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+    except OSError:
+        return {"path": str(p.resolve()), "size": None, "mtime_ns": None}
+
+def source_fingerprint() -> str:
+    """SHA-256 of the source code of the modules that build the devices."""
+    import importlib
+    h = hashlib.sha256()
+    for name in _SOURCES:
+        mod = importlib.import_module(name)
+        h.update(Path(mod.__file__).read_bytes())
+    return h.hexdigest()
+
+def build_key(settings: dict, input_files) -> dict:
+    """Cache key: build settings, input-file fingerprints, builder source hash."""
+    return {"schema": SCHEMA, "settings": json.loads(json.dumps(settings, default=str)),
+            "files": [file_fingerprint(f) for f in input_files],
+            "sources": source_fingerprint()}
+
+def cache_dir(folder, results_name) -> Path:
+    return Path(folder) / str(results_name) / "Static"
+
+def _difference(previous: dict, key: dict) -> Optional[str]:
+    """Why a stored key does not match (None: it matches, possibly with missing inputs)."""
+    if previous.get("schema") != key["schema"]:
+        return "cache format changed"
+    if previous.get("sources") != key["sources"]:
+        return "builder source code changed"
+    changed = sorted(k for k in set(previous["settings"]) | set(key["settings"])
+                     if previous["settings"].get(k) != key["settings"].get(k))
+    if changed:
+        return f"settings changed: {changed}"
+    old = {f["path"]: f for f in previous["files"]}
+    for f in key["files"]:
+        o = old.get(f["path"])
+        if o is None:
+            return f"new input file {f['path']}"
+        if f["size"] is None:          # input missing here: keep the cached build
+            continue
+        if (o["size"], o["mtime_ns"]) != (f["size"], f["mtime_ns"]):
+            return f"input file changed: {f['path']}"
+    return None
+
+def load_build(path, key, verbose: bool = True) -> Optional[dict]:
+    """The cached build if its key matches, else None (with the reason printed)."""
+    path = Path(path)
+    say = print if verbose else (lambda *a, **k: None)
+    if not (path / "build_key.json").is_file() or not (path / "build.pkl").is_file():
+        say(f"{'Build cache:':20s}nothing cached in {path}; building", flush=True)
+        return None
+    try:
+        reason = _difference(json.loads((path / "build_key.json").read_text()), key)
+    except Exception as exc:
+        reason = f"unreadable key ({type(exc).__name__})"
+    if reason:
+        say(f"{'Build cache:':20s}{reason}; rebuilding", flush=True)
+        return None
+    try:
+        with open(path / "build.pkl", "rb") as f:
+            payload = pickle.load(f)
+    except Exception as exc:
+        say(f"{'Build cache:':20s}cannot load build.pkl ({type(exc).__name__}: {exc}); rebuilding", flush=True)
+        return None
+    missing = [f["path"] for f in key["files"] if f["size"] is None]
+    if missing:
+        say(f"{'Build cache:':20s}input files not found, using the cached build as it is: {missing}", flush=True)
+    say(f"{'Build cache:':20s}loaded the built device from {path} (no DFT file read)", flush=True)
+    return payload
+
+def _vertices(obj, method):
+    """Static vertices (sparse) and their device orbitals, for the Delta files."""
+    if hasattr(obj, "vertex_own"):                       # DysonSystem
+        total = method == "liechtenstein_sup" and obj.info.get("vertices", "own") == "region"
+        Ds = obj.vertex_total if total else obj.vertex_own
+        return [sparse.csr_matrix(D) for D in Ds], [np.asarray(o, dtype=np.int64) for o in obj.orbs]
+    Ds, os_ = obj.vertices(method)
+    return [sparse.csr_matrix(D) for D in Ds], [np.asarray(o, dtype=np.int64) for o in os_]
+
+def save_build(path, key, payload: dict, method: str, save_deltas: bool = True) -> Path:
+    """Write the build (pickle) and its key atomically; optionally the Delta files."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    _atomic_bytes(path / "build.pkl", pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+    if save_deltas:
+
+        Ds, os_ = _vertices(payload["obj"], method)
+        for k, (D, o) in enumerate(zip(Ds, os_)):
+            save_local_delta(path / f"Delta_{'ij'[k]}.npz", D, o)
+    _atomic_json(path / "build_key.json", key)          # last: marks the cache complete
+    return path
+

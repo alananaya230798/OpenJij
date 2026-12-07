@@ -41,12 +41,9 @@ dist/
 *.VT
 
 #Folsers
-tutorial1_runs/
-Old_Tutorials/
-Examples/
+Results/
+Old_Folders/
+tutorials/results
 Self_Energies/
 geom_opt/
 
-#python scripts
-RKKY_calc_2B.py
-RKKY_calc_Hadatom.py

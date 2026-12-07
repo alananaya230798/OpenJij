@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Single-method H-adatom exchange driver for OpenJij.
+"""Single-method adatom exchange driver for OpenJij (H adatoms here; any adatom species
+works: set adatom_species, e.g. "F", and the defect files).
 
-Requires Exchange_Workflow.py, plot_dependencies.py and their dependencies.
-Select exactly ONE METHOD below, then run:
-    mpirun -np 8 python H_adatom_exchange_run.py
+Requires the OpenJij modules (oj_device, oj_exchange, oj_parallel, oj_periodic, oj_plot) on
+the Python path. Select exactly ONE METHOD below, then run:
+    mpirun -np 8 python calc_Hadatom.py [DEFECT_I DEFECT_J N_DIST BASIS METHOD]
 
-The workflow performs hydrogen downfolding internally; there is no need to
-prepare/load the old Hydrogen_downfold/*.npz files in this driver.
+The same calculations can be run from an input file: python openjij_run.py input.in
+(see examples/*.in). The workflow downfolds the adatoms internally.
 """
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")  # save figures on clusters without a graphical display
 from matplotlib import pyplot as plt
 from mpi4py import MPI
-from Exchange_Workflow import run_exchange
-from plot_dependencies import (
-    plot_setup,
-    plot_vertices,
-    plot_dos,
-)
+from oj_exchange import ReferenceRuns, run_exchange
+from oj_plot import plot_dos, plot_frozen_energy, plot_setup, plot_vertices
 import sys
 import numpy as np
 # =====================================================================
@@ -34,12 +31,13 @@ METHODS = {
     "rkky": "rkky",
     "rkky_sup": "rkky_sup",
     "lkag_sup": "liechtenstein_sup",
-    "rkky_nm": "rkky_nm",
     "lkag": "liechtenstein",
+    "frozen": "frozen",               # frozen-potential energy curve, two-defect DFT device
+    "frozen_sup": "frozen_sup",       # same on the superposition
 }
 
 # Method
-METHOD = "rkky"              # rkky, rkky_sup, lkag_sup
+METHOD = "lkag"              # rkky, rkky_sup, lkag_sup, lkag, frozen, frozen_sup
 BASIS = "pz+dpi+dz2[5]"      # pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2 (dz2 within 5 Ang of the anchors; "pz+dpi+dz2[6]" sets R), full
 N_IMP = 5
 N_BUFFER = 1
@@ -53,14 +51,26 @@ REGION_ASSIGN = "nearest"           # None -> 'dominant' (rkky, rkky_sup, lkag_s
 REGION_WEIGHT = "delta"        # 'delta' (||H_up-H_dn|| per atom, eV) or 'mulliken' (|m_a|, muB)
 REGION_WMIN = 1e-3             # threshold: 1e-3 eV (1 meV, recommended) for 'delta';
                                # fast option: REGION_WEIGHT='mulliken' with 1e-3 muB
-DFT_RADIUS = 8.0               # only for REGION = 'radius' / 'square'
+DFT_RADIUS = 8.5               # only for REGION = 'radius' / 'square'
 SPARSITY_ATOL = 1e-6           # eliminate_zeros tolerance for every H/S read
-RKKY_NM_VERTEX_SOURCE = "fm"   # "fm" or "single"
+LONGITUDINAL = True           # lkag, lkag_sup: also the same-spin kernel P (run.result.P_meV)
+FROZEN_REGION = "j"            # frozen methods: region whose exchange field is rotated
+N_ANGLES = 8                   # frozen methods: angles in (0, pi) (harmonics 1..N_ANGLES)
 VERTEX = "full"                # 'full' (whole region block of H_up-H_dn) or 'onsite' (TB2J-style)
 SUP_VERTICES = "region"        # 'region' (default in rkkky_sup and lkag_sup) or 'own' (only option in rkky)
 
-# lkag (two-defect DFT files) only
-LKAG_REFERENCE = "both"          # 'FM', 'AFM' or 'both' (both: J_FM, J_AFM and their mean)
+# Magnetic reference
+# lkag / frozen (two-defect DFT files): 'FM', 'AFM' or 'both' (two independent runs)
+LKAG_REFERENCE = "both"
+# lkag_sup / rkky_sup / frozen_sup (superposition of the single-defect files): 'FM', 'AFM'
+# (defect j reversed), 'auto' (FM on the same sublattice, AFM on opposite ones) or 'both'.
+# NOTE: with 'both' the two runs are independent; combine them yourself:
+#   J' = (J_FM + J_AFM)/2 (bilinear, compare with the DFT energies),
+#   B_eff = (J_FM - J_AFM)/4 (non-Heisenberg part). 
+#   Check first that both references are
+
+SUP_REFERENCE = "both"         # for lkag_sup and rkky_sup  
+FSM_CORRECTION = True          # remove the fixed-spin-moment splitting of the two-defect files
 PERIODIC = False               # True: periodic DFT cell with its k grid (no electrodes)
 TIME_REVERSAL = True           # periodic mode: fold k and -k exactly
 KGRID = None                   # periodic mode: None -> kgrid_Monkhorst_Pack of the DFT file
@@ -90,11 +100,10 @@ defect_dict = {
 
 # Two-defect DFT Hamiltonian templates. Change these to your actual directories.
 # Supported placeholders: {defect_i}, {defect_j}, {n_dist}, {system_name}
-# FM / AFM: spin-polarized FM / AFM two-H device; NM: nonmagnetic two-H device.
+# FM / AFM: spin-polarized FM / AFM two-H device.
 DEVICE_FILES = {
     "FM": str(HOME / "J_{defect_i}/n{n_dist}/{defect_j}/FM/siesta_FM.fdf"),
     "AFM": str(HOME / "J_{defect_i}/n{n_dist}/{defect_j}/AFM/siesta_AFM.fdf"),
-    "NM": str(HOME / "J_{defect_i}/n{n_dist}/{defect_j}/NM/siesta_NM.fdf"),
 }
 
 # Optional command-line arguments
@@ -109,7 +118,7 @@ elif len(sys.argv) != 1:
     raise SystemExit( "Usage: python H_adatom_exchange_run.py [DEFECT_I DEFECT_J N_DIST BASIS]")
 
 # Output
-IS_DFT_DEVICE = METHOD in ("rkky_nm", "lkag")
+IS_DFT_DEVICE = METHOD in ("lkag", "frozen")
 EFFECTIVE_DOWNFOLD = DOWNFOLD and not IS_DFT_DEVICE
 
 folder = Path("Examples/HydrogenAdatomInGNR") / f"{BASIS}_{METHOD}"
@@ -118,18 +127,19 @@ results_name += f"_{REGION}"
 
 if REGION in ("radius", "square"):
     results_name += f"{DFT_RADIUS:.2f}"
-if IS_DFT_DEVICE:
-    if METHOD == "rkky_nm":
-        results_name += f"_{RKKY_NM_VERTEX_SOURCE}"
 if EFFECTIVE_DOWNFOLD:
     results_name += "_downfold"
 if METHOD == "lkag" and PERIODIC:
     results_name += "_periodic"
-if METHOD == "lkag" and LKAG_REFERENCE == "AFM":
+if METHOD in ("lkag", "frozen") and LKAG_REFERENCE == "AFM":
     results_name += "_AFMref"
+if METHOD in ("frozen", "frozen_sup"):
+    results_name += f"_rot{FROZEN_REGION}"
+if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") and SUP_REFERENCE.upper() in ("AFM", "AUTO"):
+    results_name += "_AFMref" if SUP_REFERENCE.upper() == "AFM" else "_autoref"
 if VERTEX == "onsite":
     results_name += "_onsite"
-if METHOD in ("rkky_sup", "lkag_sup"):
+if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup"):
     results_name += f"_{SUP_VERTICES}"
 
 
@@ -162,10 +172,8 @@ def main():
 
     # Resolve only the two-defect files needed by the selected method.
     required = []
-    if METHOD == "lkag":
+    if METHOD in ("lkag", "frozen"):
         required = {"FM": ["FM"], "AFM": ["AFM"], "both": ["FM", "AFM"]}[LKAG_REFERENCE]
-    elif METHOD == "rkky_nm":
-        required = ["NM"] + (["FM"] if RKKY_NM_VERTEX_SOURCE == "fm" else [])
 
     device_files = {}
     for state in required:
@@ -209,14 +217,18 @@ def main():
         region_weight=REGION_WEIGHT,
         region_wmin=REGION_WMIN,
         vertex=VERTEX,
-        vertices=SUP_VERTICES if METHOD in ("rkky_sup", "lkag_sup") else "own", # for rkky_sup and lkag_sup
+        vertices=SUP_VERTICES if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") else "own",
         temperature_check=TEMPERATURE_CHECK,
         sparsity_atol=SPARSITY_ATOL,
-        # for rkky+nm 
-        vertex_source=RKKY_NM_VERTEX_SOURCE if METHOD == "rkky_nm" else None,
         builder_kwargs={"axis": TRANSPORT_AXIS},
         **(dict(reference=LKAG_REFERENCE, periodic=PERIODIC, time_reversal=TIME_REVERSAL,
                 kgrid=KGRID) if METHOD == "lkag" else {}),
+        **(dict(reference=LKAG_REFERENCE) if METHOD == "frozen" else {}),
+        **(dict(reference=SUP_REFERENCE) if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") else {}),
+        longitudinal=LONGITUDINAL and METHOD in ("lkag", "lkag_sup"),
+        frozen_region=FROZEN_REGION,
+        n_angles=N_ANGLES,
+        fsm_correction=FSM_CORRECTION,
         align=ALIGN,
         nk=NK,
         lead_eta=LEAD_ETA,
@@ -231,7 +243,7 @@ def main():
     # Nonroot MPI ranks return None and never generate duplicate figures.
     if run is None:
         return
-    if hasattr(run, "J_mean"):                 # LKAG_REFERENCE = 'both'
+    if isinstance(run, ReferenceRuns):         # reference = 'both': two independent runs
         print(run.summary(), flush=True)
         for r in (run.FM, run.AFM):
             make_plots(r)
@@ -245,6 +257,8 @@ def make_plots(run):
     plot_dir.mkdir(parents=True, exist_ok=True)
 
     save_fig(plot_setup(run), "01_device_setup", plot_dir)
+    if run.method in ("frozen", "frozen_sup"):
+        save_fig(plot_frozen_energy(run)[0], "07_frozen_energy", plot_dir)
     for k, fig in enumerate(plot_vertices(run)):
         save_fig(fig, f"02_delta_{'ij'[k]}", plot_dir)
 

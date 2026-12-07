@@ -1,0 +1,24 @@
+# OpenJij input: two-defect LKAG (liechtenstein) on the DFT FM and AFM devices
+# Run:  python openjij_run.py examples/lkag_H0H1.in        (mpirun -np N ... for MPI)
+system_name     GNR
+pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
+%block device_files
+  FM   /home/cluster_mount/J_GNRs/J_{defect_i}/n{n_dist}/{defect_j}/FM/siesta_FM.fdf
+  AFM  /home/cluster_mount/J_GNRs/J_{defect_i}/n{n_dist}/{defect_j}/AFM/siesta_AFM.fdf
+%endblock device_files
+
+cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
+
+method            lkag                     # two-defect DFT device (adatoms explicit)
+pairs             H0-H0 H0-H1 H0-H2 H0-H3           # defect_i-defect_j, scanned
+n_dist            2 3 4 5 6                         # label of the two-defect DFT files
+reference         both                              # FM and AFM files: two independent runs
+basis             pz+dpi+dz2[5]
+region            disjoint
+region_wmin       1e-3                              # eV, weight ||H_up - H_dn||_aa
+longitudinal      true                              # true: also the same-spin kernel P
+folder            ../Results/HydrogenAdatomInGNR/LKAG
+lead_eta          1e-5      
+self_energy_mode  compute
+orbital_resolved  true
+write_results     true 

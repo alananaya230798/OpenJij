@@ -1,0 +1,21 @@
+# OpenJij input: frozen-potential energy curve (finite rotation of region j)
+system_name     GNR
+pristine_file   ../DFT_Files/H_adatom/Elec/Elec/siesta/siesta.fdf
+%block defect_files
+  H0   ../DFT_Files/H_adatom/GNR_H0/siesta/siesta.fdf
+  H1   ../DFT_Files/H_adatom/GNR_H1/siesta/siesta.fdf
+%endblock defect_files
+%block device_files
+  FM   ../DFT_Files/H_adatom/J_{defect_i}/n{n_dist}/{defect_j}/FM/siesta_FM.fdf
+  AFM  ../DFT_Files/H_adatom/J_{defect_i}/n{n_dist}/{defect_j}/AFM/siesta_AFM.fdf
+%endblock device_files
+cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
+
+method          frozen                 # frozen_sup: same on the superposition
+pairs           H0-H1
+n_dist          3
+reference       both
+frozen_region   j                      # region whose exchange field is rotated
+n_angles        8                      # angles in (0, pi): harmonics 1..8
+basis           pz+dpi+dz2[5]
+folder          ../results/frozen

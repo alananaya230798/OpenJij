@@ -1,54 +1,32 @@
-# -*- coding: utf-8 -*-
-"""Visualizations of exchange calculations (any method).
+"""oj_plot - OpenJij module 5: visualization of setups and results.
 
-    from Exchange_Workflow import run_exchange
-    from plot_dependencies import *
-
-    run = run_exchange(method="liechtenstein", ...)
-    plot_all(run)
-
-From a results folder (also results copied from the cluster):
-    plot_orbital_contributions(results_dir)   J from pairs of orbital classes
-    plot_exchange_kernel(results_dir)         weighted kernel along the contour
-    plot_atomic_contributions(results_dir)    map of the atom-resolved contributions
-    atomic_contributions_table(results_dir)   the same as a table
-
-From the ExchangeRun returned by run_exchange (they need the device or system):
-    plot_setup(run)       device, vertex regions (+ Mulliken moments), electrodes, anchors
-    plot_vertices(run)    spin splitting of the two vertices per atom, zoomed on the defects
-
-The geometry plots also take a built Device / DysonSystem, or are called from it:
-    dev = PristineTiled(...).build("rkky");  dev.plot_setup();  dev.plot_vertices()
-    builder.plot_setup()  /  builder.plot_vertices()      (last build of the builder)
-    plot_dos(run)         DOS of the reference of the method, with a comparison
-    plot_all(run)         everything above
-
-Only numpy, matplotlib and scipy are needed here (plus plot_atoms and
-get_Delta_orbital_atoms from J_dependencies). Optional libraries for new plots
-(sisl.viz, plotly, ase, ...) should be loaded with optional_import() inside the
-function that needs them, so this module keeps loading without them.
+  plot_setup / plot_vertices   device, electrodes, defect regions and |Delta| per atom
+  plot_exchange_kernel         Im[p w K(z)] on the contour (where J comes from)
+  plot_orbital_contributions / plot_atomic_contributions   orbital-class and atom maps of J
+  plot_dos                     DOS of the reference (run_exchange(..., dos_energies=...))
+  plot_frozen_energy           frozen-potential energy curve E(phi) and its harmonics
+  plot_J_vs_distance           J against distance for several runs / references
+All functions take an ExchangeRun / ReferenceRuns or a results folder.
 """
 from __future__ import annotations
-
 import importlib
+import matplotlib.pyplot as plt
+import numpy as np
+import os
+import sisl
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 from pathlib import Path
 from typing import Optional
+import oj_device as ojd
+from oj_exchange import ExchangeRun, load_results
 
-import numpy as np
-import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1 import make_axes_locatable
-import J_dependencies as JD
-from Device_Builder import compute_dos
-from Exchange_Workflow import ExchangeRun, load_results
+__all__ = ['atomic_contributions_table', 'draw_anchors', 'draw_electrodes', 'draw_regions', 'optional_import', 'plot_all', 'plot_atomic_contributions', 'plot_dos', 'plot_exchange_kernel', 'plot_orbital_contributions', 'plot_setup', 'plot_frozen_energy', 'plot_J_vs_distance', 'plot_vertices', 'region_atoms']
 
-__all__ = ["plot_setup", "plot_vertices", "plot_regions", "region_atoms", "draw_regions",
-           "draw_electrodes", "draw_anchors",
-           "plot_orbital_contributions", "plot_exchange_kernel",
-           "plot_atomic_contributions", "atomic_contributions_table", "plot_dos", "plot_all",
-           "optional_import"]
 
+# ============================================================================
+# Plots of setups, vertices, kernels, DOS and results
+# ============================================================================
 REGION_COLORS = ("red", "blue")       # vertex region of defect i / defect j
-
 
 def _view(src, method=None):
     """Everything the geometry plots need, from an ExchangeRun, a Device or a DysonSystem.
@@ -58,7 +36,7 @@ def _view(src, method=None):
     follow info['vertices']).
     """
     from types import SimpleNamespace
-    from Device_Builder import canonical_method
+    from oj_device import canonical_method
     if isinstance(src, ExchangeRun):
         obj, cfg = src.obj, src.config
         Ds, orbs = src.vertices()
@@ -86,22 +64,19 @@ def _view(src, method=None):
                            left=obj.left_orbs, right=obj.right_orbs,
                            info=getattr(obj, "info", {}), distance=obj.anchor_distance)
 
-
 def region_atoms(src, method=None):
     """Device atoms of the two vertex regions (static part + folded carbons)."""
     v = src if hasattr(src, "Ds") else _view(src, method)
     return [np.unique(v.g.o2a(np.asarray(o, dtype=int))) for o in v.orbs]
 
-
 # Marker areas of plot_atoms (points^2), so overlays have the same size as the atoms
 _ATOM_SIZE = {1: 10.0, 5: 70.0, 6: 50.0, 7: 70.0}
-ELECTRODE_COLOR = "tab:green"
 
+ELECTRODE_COLOR = "tab:green"
 
 def _atom_sizes(geometry, atoms):
     Z = np.asarray(geometry.atoms.Z)[np.asarray(atoms, dtype=int)]
     return np.array([_ATOM_SIZE.get(int(z), 50.0) for z in Z])
-
 
 def draw_regions(ax, geometry, regions, colors=REGION_COLORS, lw: float = 1.0,
                  alpha: float = 1.0, bond: float = 1.77, labels=("region i", "region j"),
@@ -154,7 +129,6 @@ def draw_regions(ax, geometry, regions, colors=REGION_COLORS, lw: float = 1.0,
                               label=f"{labels[k]} ({int(inside.sum())} atoms)"))
     return handles
 
-
 def draw_electrodes(ax, src, color: str = ELECTRODE_COLOR, lw: float = 1.0):
     """Open rings (atom size) on the left and right electrode cells of the device."""
     from matplotlib.lines import Line2D
@@ -165,7 +139,6 @@ def draw_electrodes(ax, src, color: str = ELECTRODE_COLOR, lw: float = 1.0):
                edgecolors=color, linewidths=lw, zorder=6)
     return [Line2D([0], [0], marker="o", ls="none", markerfacecolor="none", markeredgecolor=color,
                    markeredgewidth=lw, markersize=7, label="electrodes")]
-
 
 def draw_anchors(ax, src, colors=REGION_COLORS, s: float = 220.0, lw: float = 1.8):
     """Dashed circles on the two defect anchors."""
@@ -182,12 +155,10 @@ def draw_anchors(ax, src, colors=REGION_COLORS, s: float = 220.0, lw: float = 1.
                               label=f"defect {'ij'[i]} anchor"))
     return handles
 
-
 def _legend_below(ax, handles):
     # below the x label, at a fixed distance in font units (independent of the aspect)
     ax.legend(handles=handles, fontsize=7, loc="upper center", bbox_to_anchor=(0.5, 0.0),
               borderaxespad=5.5, ncol=min(len(handles), 5), frameon=False)
-
 
 def optional_import(module: str, purpose: str = "this plot"):
     """Import an optional plotting library, with a clear message if it is missing."""
@@ -197,24 +168,24 @@ def optional_import(module: str, purpose: str = "this plot"):
         raise ImportError(f"{purpose} needs the optional package '{module}' "
                           f"(pip install {module.split('.')[0]})") from err
 
-
 def _dir(run_or_dir) -> Path:
     return run_or_dir.results_dir if isinstance(run_or_dir, ExchangeRun) else Path(run_or_dir)
-
 
 # ===========================================================================
 # Plots from the results folder (any method, also results from the cluster)
 # ===========================================================================
 def _orbital_classes(geo, side):
-    """Masks of the vertex orbitals: carbon pz, adatom H, d (only nonempty classes)."""
+    """Masks of the vertex orbitals: carbon pz, adatom (any species), d (only nonempty
+    classes). The adatoms are the saved adatom_atoms (else the H atoms)."""
     names = geo[f"orbital_names_{side}"]
-    Z = geo["Z"][geo[f"atoms_{side}"]]
-    h = Z == 1
+    atoms = geo[f"atoms_{side}"]
+    Z = geo["Z"][atoms]
+    ad = geo["adatom_atoms"] if "adatom_atoms" in geo.files else []
+    h = (Z == 1) | np.isin(atoms, np.asarray(ad, dtype=int))
     classes = {"C-pz": np.array(["pz" in n for n in names]) & ~h,
-               "H": h,
+               "adatom": h,
                "d": np.array(["d" in n for n in names]) & ~h}
     return {k: v for k, v in classes.items() if v.any()}
-
 
 def plot_orbital_contributions(run_or_dir, ax=None):
     """Bar chart of J from pairs of orbital classes (rows i, columns j)."""
@@ -238,7 +209,6 @@ def plot_orbital_contributions(run_or_dir, ax=None):
     plt.setp(ax.get_xticklabels(), rotation=30)
     plt.tight_layout()
     return dict(zip(labels, values))
-
 
 def plot_exchange_kernel(run_or_dir):
     """Weighted kernel along the contour: total, orbital classes, and the contour."""
@@ -278,7 +248,6 @@ def plot_exchange_kernel(run_or_dir):
     plt.tight_layout()
     return fig
 
-
 def _atomic(res, geo):
     J_orb = res["J_orb_meV"]
     xyz = geo["xyz"]
@@ -288,7 +257,6 @@ def _atomic(res, geo):
     np.add.at(Jj, aj, J_orb.sum(axis=0))
     selected = np.union1d(ai, aj)
     return Ji, Jj, 0.5 * (Ji + Jj), selected
-
 
 def atomic_contributions_table(run_or_dir) -> None:
     """Print the atom-resolved contributions J_i, J_j and their symmetric average."""
@@ -301,7 +269,6 @@ def atomic_contributions_table(run_or_dir) -> None:
         print(f"{a:6d} {Z[a]:4d} {xyz[a, 0]:10.3f} {xyz[a, 1]:10.3f} {Ji[a]:14.6f} {Jj[a]:14.6f} {Ja[a]:14.6f}")
     print("-" * 78)
     print(f"Total J = {float(res['J_meV']):.6f} meV")
-
 
 def plot_atomic_contributions(run_or_dir, label_top: int = 5, cmap: str = "coolwarm"):
     """Map of the atom-resolved contributions (top view and side view)."""
@@ -343,7 +310,6 @@ def plot_atomic_contributions(run_or_dir, label_top: int = 5, cmap: str = "coolw
     plt.tight_layout()
     return fig
 
-
 # ===========================================================================
 # Plots that need the run (device, vertices, DOS)
 # ===========================================================================
@@ -360,7 +326,6 @@ def _zoom(ax, v, window, ylim=None):
     if ylim is not None:
         ax.set_ylim(*ylim)
 
-
 def plot_setup(src, method: Optional[str] = None, ylim=None, show_regions: bool = True,
                region_lw: float = 1.0, region_style: str = "rings", window=None):
     """Device geometry with the vertex regions (red / blue rings, Mulliken moment of every
@@ -373,7 +338,7 @@ def plot_setup(src, method: Optional[str] = None, ylim=None, show_regions: bool 
     v = _view(src, method)
     g = v.g
     fig, ax = plot_atoms(g, annotate=False, size=12)
-    handles = [] 
+    handles = []
     if show_regions:
         labels = ["region i", "region j"]
         rep = v.info.get("region_moments_muB")
@@ -390,9 +355,6 @@ def plot_setup(src, method: Optional[str] = None, ylim=None, show_regions: bool 
     ax.set_title(f"{v.method}: device ({v.builder}), region {v.region}, "
                  f"d = {v.distance:.2f} Å", fontsize=9)
     return fig
-
-
-plot_regions = plot_setup        # merged into plot_setup (kept as an alias)
 
 
 def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: float = 0.25,
@@ -415,9 +377,9 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: float = 0.
     regions = region_atoms(v) if show_regions else None
     figs = []
     for k, (D, o) in enumerate(zip(v.Ds, v.orbs)):
-        color = (JD.get_Delta_orbital_atoms(H, D, "pz", orb_host=np.asarray(o))
-                 + JD.get_Delta_orbital_atoms(H, D, "s", orb_host=np.asarray(o))
-                 + JD.get_Delta_orbital_atoms(H, D, "dz", orb_host=np.asarray(o)))
+        color = (ojd.get_Delta_orbital_atoms(H, D, "pz", orb_host=np.asarray(o))
+                 + ojd.get_Delta_orbital_atoms(H, D, "s", orb_host=np.asarray(o))
+                 + ojd.get_Delta_orbital_atoms(H, D, "dz", orb_host=np.asarray(o)))
         fig, ax = plot_atoms(g, color=color, size=8, vabs=vabs,
                              label=rf"$\Delta_{'ij'[k]}$ (eV)")
         handles = draw_electrodes(ax, v)
@@ -434,13 +396,11 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: float = 0.
         figs.append(fig)
     return figs
 
-
 def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region"):
     """DOS of the reference of the method, with a comparison where it exists.
 
     rkky                         pristine device
     rkky_sup, liechtenstein_sup  defect region R, compared with the pristine host on R
-    rkky_nm                      NM device, compared with the FM device (if available)
     liechtenstein                FM device, spin up and down
 
     Without `energies`, the curves computed by run_exchange(dos_energies=...) are
@@ -448,7 +408,7 @@ def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region"):
     otherwise they are computed here (serially). orbitals: device builders, 'region'
     (defect regions, default), None (total device DOS) or device orbital indices.
     """
-    from Exchange_Workflow import dos_curves, load_dos
+    from oj_device import dos_curves, load_dos
     is_run = isinstance(run_or_dir, ExchangeRun)
     d = _dir(run_or_dir)
     curves = None
@@ -459,7 +419,9 @@ def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region"):
             raise ValueError(f"{d} has no dos.npz: run run_exchange(..., dos_energies=...) "
                              "or pass the ExchangeRun and energies")
         E = np.linspace(-1, 1, 100) if energies is None else np.asarray(energies)
-        curves = dos_curves(run_or_dir.obj, run_or_dir.method, run_or_dir.config["builder"], E,
+        import oj_exchange as oje
+        curves = dos_curves(run_or_dir.obj, oje.FROZEN_METHODS.get(run_or_dir.method, run_or_dir.method),
+                            run_or_dir.config["builder"], E,
                             eta=eta, orbitals=orbitals)
     meta = curves.pop("_meta", None) if isinstance(curves, dict) else None
     method = run_or_dir.method if is_run else (meta or {}).get("method", "")
@@ -478,7 +440,6 @@ def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region"):
     ax.set_title(f"{method}: DOS")
     plt.tight_layout()
     return fig, curves
-
 
 def plot_all(run: ExchangeRun, dos: bool = True, ylim=None):
     """Every visualization of the tutorials for this run."""
@@ -501,7 +462,7 @@ def plot_contour(E_list,eta_list,W_real,W_imag,main_folder_local=None):
     ax.set_ylabel('Im$(E)$',size=16)
     ax.set_xlabel('Re$(E)$',size=16)
     divider = make_axes_locatable(ax)
-   
+
     cax = divider.append_axes("right", size="5%", pad=0.05)
     cbar=plt.colorbar(sc, cax=cax)
     cbar.set_label(r'Im(w($E$))', size=14)
@@ -511,10 +472,10 @@ def plot_contour(E_list,eta_list,W_real,W_imag,main_folder_local=None):
     return fig,ax
 
 def plot_pz_bands(H_0,H_0_DFT,path,sym_names,main_folder_local=None):
-    # Plot bands 
+    # Plot bands
     fig = plt.figure('Bands',figsize=(2,6))
     ax = fig.add_subplot(111)
-    
+
     for ham_idx, ham in enumerate([H_0_DFT,H_0]):
         band = sisl.BandStructure(ham,path,
                                30, sym_names)
@@ -524,7 +485,7 @@ def plot_pz_bands(H_0,H_0_DFT,path,sym_names,main_folder_local=None):
         for ik, eigh in enumerate(band.apply.eigh()):
             bs.append(eigh)
         bs= np.array(bs)
-        
+
         ax.set_ylim(-2,2)
         firsttime=True
         if ham_idx==0:
@@ -533,24 +494,23 @@ def plot_pz_bands(H_0,H_0_DFT,path,sym_names,main_folder_local=None):
         else:
             c='r'
             label=r'$p_z$TB'
-        
+
         for bk in bs.T:
             if(firsttime):
                 ax.plot(lk, bk, c=c, label=label)
                 firsttime=False
             else:
                 ax.plot(lk, bk, c=c)
-                
+
     xcoords = kt
     for k in xcoords:
-        plt.axvline(x=k,c='k')        
-    plt.xticks(kt, kl)        
+        plt.axvline(x=k,c='k')
+    plt.xticks(kt, kl)
     ax.legend(loc='center right')
     ax.set_xlim(kt[0],kt[-1])
     if main_folder_local!=None:
         fig.savefig(os.path.join(main_folder_local, "plots", f"Bands.png"), bbox_inches='tight')
     return fig
-
 
 def plot_atoms(device,color=[],label=None,annotate=None,size=8,vabs=0.25):
     fig = plt.figure(figsize=(size, size))
@@ -566,23 +526,23 @@ def plot_atoms(device,color=[],label=None,annotate=None,size=8,vabs=0.25):
                     z_vals = [device.xyz[i][1], device.xyz[j][1]]
                     ax.plot(x_vals, z_vals, color='gray', linewidth=1.2,zorder=1)
             if len(color) < 1:
-                if Z==5:        
-                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='pink',s=70,alpha=1,edgecolors='k',linewidths=0.1) 
+                if Z==5:
+                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='pink',s=70,alpha=1,edgecolors='k',linewidths=0.1)
                 if Z==1:
                     ax.scatter(device.xyz[i,0],device.xyz[i,1],c='white',s=10,alpha=1,edgecolors='k',linewidths=0.1)
-                if Z==6:        
+                if Z==6:
                     ax.scatter(device.xyz[i,0],device.xyz[i,1],c='gray',s=50,alpha=1,edgecolors='k',linewidths=0.1)
-                if Z==7:        
-                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='blue',s=70,alpha=1,edgecolors='k',linewidths=0.1) 
+                if Z==7:
+                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='blue',s=70,alpha=1,edgecolors='k',linewidths=0.1)
             else:
-                if Z==5:        
-                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='pink',s=70,alpha=1,edgecolors='k',linewidths=0.1) 
+                if Z==5:
+                    ax.scatter(device.xyz[i,0],device.xyz[i,1],c='pink',s=70,alpha=1,edgecolors='k',linewidths=0.1)
                 if Z==1:
                     pcm1=ax.scatter(device.xyz[i,0],device.xyz[i,1],c=color[i],cmap='RdBu',vmin=-vabs,vmax=vabs,s=10,alpha=1,edgecolors='k',linewidths=0.1)
-                if Z==6:        
+                if Z==6:
                     pcm1=ax.scatter(device.xyz[i,0],device.xyz[i,1],c=color[i],cmap='RdBu',vmin=-vabs,vmax=vabs,s=50,alpha=1,edgecolors='k',linewidths=0.1)
-                if Z==7:        
-                    pcm1=ax.scatter(device.xyz[i,0],device.xyz[i,1],c=color[i],cmap='RdBu',vmin=-vabs, vmax=vabs,s=70,alpha=1,edgecolors='k',linewidths=0.1)   
+                if Z==7:
+                    pcm1=ax.scatter(device.xyz[i,0],device.xyz[i,1],c=color[i],cmap='RdBu',vmin=-vabs, vmax=vabs,s=70,alpha=1,edgecolors='k',linewidths=0.1)
             if annotate==True:
                 ax.text(device.xyz[i,0],device.xyz[i,1],i,size=10)
     ax.set_xlabel('X (Å)')
@@ -593,4 +553,92 @@ def plot_atoms(device,color=[],label=None,annotate=None,size=8,vabs=0.25):
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad=0.05)
         plt.colorbar(pcm1, cax=cax).set_label(label=label,size=15)
+    return fig, ax
+
+
+# ===========================================================================
+# Frozen-potential energy curves and J against distance
+# ===========================================================================
+def _frozen(src):
+    """FrozenResult of an ExchangeRun, a FrozenResult or a results folder."""
+    import oj_exchange as oje
+    if isinstance(src, oje.FrozenResult):
+        return src
+    if isinstance(src, ExchangeRun):
+        return src.result
+    return oje.FrozenResult.load(Path(src) / "FrozenResult.npz")
+
+
+def plot_frozen_energy(src, ax=None, show_model: bool = True, label: Optional[str] = None):
+    """Frozen-potential energy E(phi) - E(0) against the angle phi between the moments.
+
+    src : ExchangeRun / FrozenResult / results folder of a 'frozen' or 'frozen_sup' run, or a
+          ReferenceRuns (both references on one plot). The dashed line is the bilinear +
+          biquadratic part J' cos phi + B cos^2 phi of the curve (b_1 and b_2); the
+          difference is the weight of the higher harmonics.
+    Returns (fig, ax)."""
+    import oj_exchange as oje
+    if isinstance(src, oje.ReferenceRuns):
+        fig, ax = plt.subplots(figsize=(4.8, 3.6)) if ax is None else (ax.figure, ax)
+        for ref, run in (("FM", src.FM), ("AFM", src.AFM)):
+            plot_frozen_energy(run, ax=ax, show_model=show_model, label=f"{ref} reference")
+        return fig, ax
+    r = _frozen(src)
+    fig, ax = plt.subplots(figsize=(4.8, 3.6)) if ax is None else (ax.figure, ax)
+    phi = np.linspace(0, np.pi, 181)
+    lab = label or f"{r.method}, rotate {r.region}"
+    line, = ax.plot(phi, r.omega(phi), lw=1.6, label=f"{lab}: E(phi)")
+    if show_model:
+        model = r.J_prime * (np.cos(phi) - 1) + r.B * (np.cos(phi) ** 2 - 1)
+        ax.plot(phi, model, ls="--", lw=1.0, color=line.get_color(),
+                label=f"J' cos + B cos^2 (J' = {r.J_prime:.3f}, B = {r.B:.3f} meV)")
+    ax.set_xticks([0, np.pi / 2, np.pi]); ax.set_xticklabels(["0", "pi/2", "pi"])
+    ax.set_xlabel("Angle between the moments phi")
+    ax.set_ylabel("E(phi) - E(0) [meV]")
+    ax.legend(fontsize=7)
+    ax.set_title("Frozen-potential energy curve")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_J_vs_distance(runs, ax=None, absolute: bool = True, label: Optional[str] = None):
+    """J against the anchor distance for a list of ExchangeRun / ReferenceRuns / results folders.
+    One series per method, pair (defect_i-defect_j) and reference (ReferenceRuns: FM and AFM
+    references as two series), so different pair types are never joined by a line.
+    absolute=True: |J| on a log axis, filled markers J < 0 (FM coupling), open markers J > 0
+    (AFM coupling). label: one label for everything (single series). Returns (fig, ax)."""
+    import oj_exchange as oje
+    series = {}
+    for r in runs:
+        items = ((("FM ref", r.FM), ("AFM ref", r.AFM)) if isinstance(r, oje.ReferenceRuns)
+                 else ((None, r),))
+        for tag, run in items:
+            if isinstance(run, ExchangeRun):
+                cfg = run.config
+                J, d = run.J_meV, run.obj.anchor_distance
+            else:
+                _, _, cfg = load_results(run)
+                J, d = cfg["J_meV"], cfg["anchor_distance"]
+            pair = f"{cfg.get('defect_i', '?')}-{cfg.get('defect_j', '?')}"
+            if tag is None and cfg.get("method") in oje.REFERENCE_METHODS and cfg.get("reference"):
+                tag = f"{cfg['reference']} ref"        # single run or results folder of one reference
+            key = label or ", ".join(x for x in (cfg["method"], pair, tag) if x)
+            series.setdefault(key, []).append((d, J))
+    fig, ax = plt.subplots(figsize=(6.6, 3.4)) if ax is None else (ax.figure, ax)
+    for key, pts in series.items():
+        pts = np.array(sorted(pts))
+        d, J = pts[:, 0], pts[:, 1]
+        y = np.abs(J) if absolute else J
+        line, = ax.plot(d, y, lw=0.8, label=key)
+        c = line.get_color()
+        ax.scatter(d[J < 0], y[J < 0], color=c, s=18, zorder=3)
+        ax.scatter(d[J >= 0], y[J >= 0], facecolors="white", edgecolors=c, s=18, zorder=3)
+    if absolute:
+        ax.set_yscale("log")
+    ax.set_xlabel("Anchor distance [Ang]")
+    ax.set_ylabel("|J| [meV]" if absolute else "J [meV]")
+    # legend outside the axes, on the right: it never hides a point
+    ax.legend(fontsize=7, title="filled: FM (J<0), open: AFM" if absolute else None, title_fontsize=7,
+              loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, frameon=False)
+    fig.tight_layout()
     return fig, ax
