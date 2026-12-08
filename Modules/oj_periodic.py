@@ -164,8 +164,16 @@ class PeriodicDFT:
         if not H_full.spin.is_polarized:
             raise ValueError(f"{self.file} is not spin polarized")
         keep = keep_orbitals_for(self.specs)
+        local, self.local_radii = None, []
+        if ojd.is_local_basis(self.basis):
+            # local set within R of both anchors, minimum image along the periodic axis
+            # ('opt': R of each anchor from the puckering of this cell)
+            Lfull = float(np.linalg.norm(H_full.geometry.cell[self.axis]))
+            local, self.local_radii = ojd.local_atoms_radii(
+                H_full, ojd.parse_basis(self.basis)[1], [s.resolve().anchor for s in self.specs],
+                periodic=(self.axis, Lfull), lset=ojd.local_set(self.basis))
         Hb, orig = ojd.prepare_spin_basis(H_full, basis=self.basis, keep_orbitals=keep,
-                                         dz2_centres=[s.resolve().anchor for s in self.specs])
+                                         dz2_atoms=local)
         g = Hb.geometry
         resolved = tuple(s.resolve() for s in self.specs)
         anchors = tuple(pruned_index(orig, r.anchor) for r in resolved)
@@ -213,6 +221,8 @@ class PeriodicDFT:
                       f"uniform splitting {1000 * (ef[1] - ef[0]):+.3f} meV removed (fsm_correction)")
             print(f"Cell:               {Hb.na} atoms, {Hb.no} orbitals (basis {self.basis}), "
                   f"length {L:.3f} Ang along axis {self.axis}")
+            if local is not None:
+                ojd._report_local_basis(self.basis, self.local_radii, n_atoms=len(local))
             print(f"k grid:             {self.kgrid[0]} points along axis {self.axis} "
                   f"(shift {self.kgrid[1]}), no electrodes")
             _section("Defect placement")

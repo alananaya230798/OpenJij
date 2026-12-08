@@ -37,18 +37,22 @@ CC_FILE = "/home/Magnetic_Interactions/OpenJij/ComplexContour/CC_40eV.TSCCEQ-Ele
 system_name = "GNR"
 N_DIST = 3
 PAIRS = [("H0", "H0"), ("H0", "H1")]
-BASES = ["pz", 
+BASES = [
+         "pz", 
          "pz+dpi",
          "pz+dpi+dz2[0]", 
          "pz+dpi+dz2[5]", 
-         "pz+dz"]   
+         "pz+dz",
+         "pz+dpi+sigma[5]",
+         "full"]   
+
+REF_BASIS = "full"
 
 LABELS = {"pz": "pz", "pz+dpi": "pz+dπ", "pz+dz": "pz+dπ+dz² (all)", "full": "full SZP"}
 METHOD = "liechtenstein"     # two-defect DFT device (LKAG)
-REF_BASIS = BASES[-1]        # deviations relative to this basis (put "full" last to use the full SZP basis)
 # reference: chosen per pair by auto_reference() below (run_exchange's reference='auto' exists only
 # for the superposition methods, so for the DFT device the script picks the FM or AFM file itself)
-SELF_ENERGY_MODE = "compute+write"
+SELF_ENERGY_MODE = "compute"
 REGION_ASSIGN = "nearest"              # DFT devices
 REGION_WMIN = 1e-3                     # eV
 SPARSITY_ATOL = 1e-6
@@ -116,6 +120,7 @@ def load():
 def table(rows):
     """Markdown table; deviations relative to REF_BASIS of the same pair."""
     lines = []
+    
     for pair in PAIRS:
         ref = rows.get(key(pair, REF_BASIS))
         refname = ref.get("reference", "?") if ref else "?"
@@ -168,6 +173,8 @@ for pair in PAIRS:
     for basis in BASES:
         k = key(pair, basis)
         if k in rows and "error" not in rows[k]:
+            if rank == 0:
+                print(f"SKIPPING: {k} (already completed)", flush=True)
             continue
         if rank == 0:
             print(f"\n===== {pair[0]}-{pair[1]}  n={N_DIST}  basis {basis} =====", flush=True)

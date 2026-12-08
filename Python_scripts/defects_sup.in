@@ -1,21 +1,43 @@
 # OpenJij input: single-defect methods (superposition of two single-defect DFT runs)
 system_name     GNR
-pristine_file   ../DFT_Files/H_adatom/Elec/Elec/siesta/siesta.fdf
+pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
+
 %block defect_files
-  H0   ../DFT_Files/H_adatom/GNR_H0/siesta/siesta.fdf
-  H1   ../DFT_Files/H_adatom/GNR_H1/siesta/siesta.fdf
+  H0   /home/cluster_mount/J_GNRs/GNR_H0/siesta/siesta.fdf
+  H1   /home/cluster_mount/J_GNRs/GNR_H1/siesta/siesta.fdf
+  H2   /home/cluster_mount/J_GNRs/GNR_H2/siesta/siesta.fdf
+  H3   /home/cluster_mount/J_GNRs/GNR_H3/siesta/siesta.fdf
 %endblock defect_files
+
 cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
 
-method          rkky liechtenstein_sup # scanned; rkky_sup also available
-pairs           H0-H0 H0-H1
-n_dist          2 3 4                  # cells between the anchors
-reference       both                   # liechtenstein_sup: FM and AFM superpositions
-basis           pz+dpi+dz2[5]
-downfold        true                   # H folded into its carbons (exact)
-vertices        region
-region          disjoint
-region_assign   nearest
-N_imp           5
-N_buffer        1
-folder          ../results/defects
+method          lkag_sup                 # scanned; rkky_sup also available
+pairs           H0-H0 H0-H1 H0-H2 H0-H3
+N_imp             5
+N_buffer          1
+n_dist          2 3 4                    # cells between the anchors
+reference       both                     # FM and AFM superpositions (rkky too: 'region'
+                                         # vertices carry the sign of the partner's tail)
+basis             pz+dpi+sigma[5]
+defect_type       adatom
+adatom_species    H
+downfold          true                   # H folded into its carbons (exact)
+vertices          region                 # all single-defect methods; 'own': textbook RKKY vertex
+#vertex_downfold   full                   # full for the lkag, linear only used by rkky_sup, no downfold for rkky
+region            disjoint
+region_assign     nearest
+
+lead_eta          1e-5      
+self_energy_mode  compute
+
+align              vb
+region_wmin        1e-3
+sparsity_atol      1e-6
+temperature_check  error 
+
+orbital_resolved  false
+folder            ../Results/HydrogenAdatomInGNR/LKAG_sup
+write_results     true
+
+
+

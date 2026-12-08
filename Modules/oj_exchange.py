@@ -3,10 +3,15 @@
 Kernels on the complex contour z (TranSIESTA TSCCEQ points, sum_z w F(z) = int f(e) F(e) de;
 Papior et al., Comput. Phys. Commun. 212, 8 (2017)):
 
-  rkky               K = Tr[D_i G0_ij D_j G0_ji]              pristine G0 (PristineTiled)
-  rkky_sup           same kernel, spin-averaged G of the superposed reference
+  rkky               K = Tr[D_i G0_ij D_j G0_ji]              pristine G0 (superposition system,
+                                                              no adatom vertex term)
+  rkky_sup           same kernel, spin-averaged G_V of the superposed reference
   liechtenstein(_sup) K = Tr[D_i Gup_ij D_j Gdn_ji]           LKAG, Liechtenstein et al.,
                                                               JMMM 67, 65 (1987)
+  The three single-defect methods are successive approximations of one assembled pair
+  model (liechtenstein_sup -> rkky_sup for delta_scale -> 0 -> rkky for V_x -> 0); with
+  'region' vertices (default) and the same regions in all of them. Derivations, including
+  the downfolded adatom vertices: docs/derivations.pdf (8 Dec 2026).
   J = 1000 Im sum_z p w K(z) [meV],  p = -1/(2 pi):  J = (E_FM - E_AFM)/2, J < 0 FM.
   AFM reference: the kernel with signed vertices is -J; the sign is flipped (s_i s_j).
   longitudinal=True: P = same with (K_upup + K_dndn)/2 (longitudinal response). TB2J's
@@ -478,7 +483,9 @@ def calculate_exchange(
     lead_mu : float
         Chemical potential written in TBTGF header (eV).
     downfold : bool
-        Supported only for 'rkky' (adatom correction to magnetic vertices).
+        LEGACY, PristineTiled 'rkky' only: vertex + Sigma_A^up - Sigma_A^dn with the bare G0
+        ('dressed vertex' ansatz, not a term of the pair expansion; run_exchange no longer
+        uses it).
         If True, requires adatom_i, adatom_j (prepare_adatom_downfold data of any
         adatom species), mapped_c_orbs_i and mapped_c_orbs_j. 'liechtenstein' keeps
         the adatoms explicit.
@@ -887,6 +894,54 @@ def calculate_exchange(
 # ============================================================================
 # Kernels of the superposition methods (rkky_sup, liechtenstein_sup)
 # ============================================================================
+# ===========================================================================
+# Vertex models of the single-defect methods (printed in every run)
+# ===========================================================================
+# A rotation model says WHICH part of the exchange field turns when "moment i" turns.
+#   'region': the total splitting inside region i, s_i Delta_i + s_j Delta_j restricted to the
+#             region (the partner's tail rotates with i). LKAG rotates local moments, i.e. the
+#             total local field; this is also what the two-defect DFT device does (its Delta
+#             cannot be split by owner). Most physical for liechtenstein_sup / frozen_sup.
+#   'own':    the defect's own single-defect splitting s_i Delta_i on region i (independent
+#             insertions, the vertex of textbook RKKY, J_sd S_i . s(r_i)). In a second-order
+#             theory the field of each insertion belongs to it, so this is the natural vertex
+#             of rkky / rkky_sup; 'region' there is the weak-field limit of liechtenstein_sup
+#             (and of the DFT LKAG definition) and counts the partner's tail as pair exchange.
+# Both give the exact theta_i theta_j coefficient of their own model; they differ in the model.
+VERTEX_MODELS = {
+    "region": ("total splitting of the superposed pair in each disjoint region; the whole "
+               "region (partner's tail included) rotates rigidly - LKAG/DFT-device definition"),
+    "own": ("own single-defect splitting of each defect on its region (independent "
+            "insertions); the partner's tail is not rotated"),
+}
+_SECOND_ORDER = ("rkky", "rkky_sup")
+_LKAG_LIKE = ("liechtenstein_sup", "frozen_sup")
+
+_WARNED = set()
+
+def _warn_once(message: str, stacklevel: int = 3) -> None:
+    """warnings.warn once per process and message (the vertex-model notes would otherwise
+    repeat in every run of a scan; the model is also printed in every run header)."""
+    if message not in _WARNED:
+        _WARNED.add(message)
+        warnings.warn(message, stacklevel=stacklevel)
+
+def vertex_model(method: str, vertices: str):
+    """(description, warning or None) of the vertex choice of a single-defect method.
+    The warning says when the choice is not the most physical one for that method."""
+    desc = VERTEX_MODELS[vertices]
+    warn = None
+    if method in _SECOND_ORDER and vertices == "region":
+        warn = (f"{method} with vertices='region': the tail of defect j inside region i rotates "
+                "with i, so part of j's own polarization is counted as pair exchange. This keeps "
+                f"{method} the weak-field limit of liechtenstein_sup / the DFT LKAG definition; the "
+                "textbook RKKY vertex (independent insertions) is vertices='own'.")
+    elif method in _LKAG_LIKE and vertices == "own":
+        warn = (f"{method} with vertices='own': only the defect's own single-defect field rotates; "
+                "the partner's tail inside the region stays collinear in G_up, G_dn. LKAG rotates "
+                "the total local field (vertices='region', as the two-defect DFT device).")
+    return desc, warn
+
 def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, contour_weights,
                              prefactor=-1.0 / (2 * np.pi), lead_eta: float = 1e-5,
                              vertex_downfold: str = "linear", orbital_resolved: bool = False,
@@ -907,17 +962,22 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
                       (result.P_meV); rkky_sup: P = J (one propagator).
 
     Same kernel and conventions as calculate_exchange:
-        K(z) = Tr[Delta_i G_ij Delta_j G_ji]           rkky_sup
+        K(z) = Tr[Delta_i G0_ij Delta_j G0_ji]         rkky       (pristine host, no adatom term)
+        K(z) = Tr[Delta_i G_ij Delta_j G_ji]           rkky_sup   (G = G_V, spin-averaged)
         K(z) = Tr[Delta_i G_up_ij Delta_j G_dn_ji]     liechtenstein_sup
         J    = 1000 * Im sum_z s_i s_j * prefactor * w(z) * K(z)   [meV]
     s_i s_j = -1 for a system built with reference='AFM' (signed vertices of the
     reversed defect j), +1 otherwise: J = (E_FM - E_AFM)/2 from both references.
-    vertices        : rkky_sup and liechtenstein_sup; None -> the builder's choice.
-                      'region' (builder default): total Delta of the superposed
-                      state in each (disjoint) region. 'own' (testing): own
-                      Delta of each single-defect file.
-    vertex_downfold : 'linear' or 'full' correction of the rkky_sup vertices
-                      of downfolded adatoms (liechtenstein_sup always 'full').
+    vertices        : every method; None -> the builder's choice. 'region' (default): total
+                      Delta of the superposed state in each (disjoint) region; 'own': own Delta
+                      of each single-defect file (see vertex_model; a description is printed in
+                      every run header and, when the choice is not the most physical for the
+                      method, a warning is given once per session).
+    vertex_downfold : rkky_sup with downfolded adatoms: 'linear' (default) is the adatom vertex
+                      that belongs to a second-order expansion (exact rewriting of the explicit-
+                      adatom kernel); 'full' (Sigma_up - Sigma_dn) adds O(Delta^3) terms beyond
+                      the order of the method and gives a warning. liechtenstein_sup always uses
+                      'full' (exact); rkky has no adatom term (G0 does not couple the adatom).
     comm            : optional MPI communicator; energies are distributed.
     verbose         : True -> setup and result sections (rank 0); 2 -> also one
                       line per contour energy.
@@ -941,7 +1001,15 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
         vertices = system.info.get("vertices", "region")
     if vertices not in ("own", "region"):
         raise ValueError("vertices must be 'own' or 'region'")
-    use_total = method in ("rkky_sup", "liechtenstein_sup") and vertices == "region"
+    vdesc, vwarn = vertex_model(method, vertices)
+    if vwarn:
+        _warn_once(vwarn)
+    if method == "rkky_sup" and vertex_downfold == "full" and system.adatoms:
+        _warn_once("rkky_sup with vertex_downfold='full': Sigma_A^up - Sigma_A^dn contains "
+                   "O(Delta^3) terms while rkky_sup is second order in Delta (G_V has no spin "
+                   "splitting); the consistent vertex is 'linear' (exact at second order, the "
+                   "delta_scale -> 0 limit of liechtenstein_sup).")
+    use_total = vertices == "region"
     if use_total and system.info.get("vertex_overlap_orbitals", 0):
         raise ValueError(f"{method} with vertices='region' requires disjoint vertex "
                          "regions; reduce radius or use vertices='own'")
@@ -996,8 +1064,13 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
         sdev = ojd._SparseDevice(system)
 
     def vertex(k, z):
+        # rkky: bare G0 has no carbon-adatom coupling, so the second-order kernel has no
+        # adatom part (the adatom acts only through Delta_CC of its single-defect file).
+        # rkky_sup: first order in the adatom splitting ('linear', exact at second order).
+        # liechtenstein_sup: Sigma_A^up - Sigma_A^dn (all orders, exact).
         return dyson_vertex(system, k, z, total=use_total,
-                            full=method == "liechtenstein_sup" or vertex_downfold == "full")
+                            full=method == "liechtenstein_sup" or vertex_downfold == "full",
+                            adatoms=method != "rkky")
 
     def lead_terms(z, ie):
         if self_energy_mode == "compute":
@@ -1057,8 +1130,8 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     import time
     t_start = time.perf_counter()
     if verbose and rank == 0:
-        vert = f"vertices='{vertices}'" if method in ("rkky_sup", "liechtenstein_sup") else "own vertices"
-        if method != "liechtenstein_sup" and system.adatoms:
+        vert = f"vertices='{vertices}'"
+        if method == "rkky_sup" and system.adatoms:
             vert += f", vertex_downfold='{vertex_downfold}'"
         rows = [("Transport axis", f"{'ABC'.index(system.semi_L[1])} (open, electrodes "
                                    f"{system.semi_L} / {system.semi_R})"),
@@ -1067,7 +1140,11 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
                 ("Defect region R", f"{nR} orbitals of {n}"),
                 ("Vertex orbitals", f"i={len(li)}, j={len(lj)} "
                                     f"(overlap {np.intersect1d(system.R[li], system.R[lj]).size})"),
-                ("Folded adatoms", f"{len(system.adatoms)}"),
+                ("Vertex model", vdesc),
+                ("Folded adatoms", f"{len(system.adatoms)}" + (
+                    " (rkky: not in G0, no adatom vertex term)" if method == "rkky" and system.adatoms
+                    else ", vertex Sigma_up - Sigma_dn (exact)" if method == "liechtenstein_sup" and system.adatoms
+                    else f", vertex '{vertex_downfold}'" if system.adatoms else "")),
                 ("Contour energies", f"{len(z_array)}" + (f" on {size} ranks" if size > 1 else "")),
                 ("Self-energies", self_energy_mode),
                 ("Prefactor", f"{complex(prefactor).real:.6f}"
@@ -1154,16 +1231,22 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     return result
 
 
-def dyson_vertex(system: ojd.DysonSystem, k: int, z, total: bool = True, full: bool = True):
+def dyson_vertex(system: ojd.DysonSystem, k: int, z, total: bool = True, full: bool = True,
+                 adatoms: bool = True):
     """Vertex Delta_k(z) of defect k (0 = i, 1 = j) of a superposition, sparse, on its
     vertex orbitals: the static block (total Delta of the region, or the own Delta of the
-    single-defect file) plus, for downfolded adatoms, the energy-dependent correction
-    Sigma_A^up(z) - Sigma_A^dn(z) on the carbons they couple to ('full'; 'linear' = first
-    order in the splitting, rkky_sup option)."""
+    single-defect file) plus, for downfolded adatoms (adatoms=True), the energy-dependent
+    adatom term on the carbons they couple to. With P = H_CA - z S_CA, R = H_AC - z S_AC,
+    g = (z S_AA - H_AA)^-1 the explicit-adatom vertex folds exactly into
+        'full'   Sigma_A^up - Sigma_A^dn = P_up g_up R_up - P_dn g_dn R_dn  (LKAG, G_up/G_dn),
+        'linear' dCA g R + P g dAC + P g dAA g R  (spin-averaged P, g, R; d = up - dn blocks):
+                 the first-order part, which is what a second-order expansion around G_V
+                 contains (rkky_sup).
+    adatoms=False: static block only (rkky: G0 does not couple the adatom)."""
     static = system.vertex_total[k] if total else system.vertex_own[k]
     D = sparse.csr_matrix(static, dtype=complex)
     loc = system.loc[k]
-    for ad in system.adatoms:
+    for ad in (system.adatoms if adatoms else ()):
         if ad.owner != k:
             continue
         corr = ad.vertex_full(z) if full else ad.vertex_linear(z)
@@ -1411,6 +1494,9 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
         raise ValueError("region must be 'i' or 'j'")
     if vertices is None:
         vertices = system.info.get("vertices", "region")
+    vdesc, vwarn = vertex_model("frozen_sup", vertices)
+    if vwarn:
+        _warn_once(vwarn)
     z_array = np.asarray(energies, dtype=complex)
     w_array = np.asarray(contour_weights, dtype=complex)
     H, R = system.H, system.R
@@ -1430,6 +1516,7 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
     rank = comm.Get_rank() if comm is not None else 0
     if verbose and rank == 0:
         rows = [("Rotated region", f"{region} ({len(Vr)} vertex orbitals, vertices='{vertices}')"),
+                ("Vertex model", vdesc),
                 ("Angles", f"{n_angles} in (0, pi), torque + sine transform"),
                 ("Reference", f"{system.info.get('reference', 'FM')}, c0 = {c0:+d}"),
                 ("Contour energies", f"{len(z_array)}")]
@@ -1476,14 +1563,15 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
 # the device, the other ranks receive it by broadcast and read no file; errors on rank 0
 # are raised on every rank. Contour energies are shared by the ranks, BLAS threads are
 # limited per rank (blas_threads); rank 0 writes the results and returns the run.
-# Notes on the reference: rkky (pristine G0, own vertices) is second order in Delta and
-# independent of it; for adatoms on opposite sublattices at short distance the FM
+# Notes on the reference: rkky and rkky_sup are second order in Delta; with 'own' vertices
+# they do not depend on the reference, with 'region' vertices only through the sign of the
+# partner's tail in each region; for adatoms on opposite sublattices at short distance the FM
 # superposition can put an antibonding spin-up level above E_F (H0-H1 at 19.9 Ang:
 # lkag_sup FM -7.76, AFM +13.00, DFT +14.12 meV): check each reference before combining.
 # method -> builder. The first four compute J; 'frozen' / 'frozen_sup' compute the
 # frozen-potential energy curve of a finite rotation with the reference of 'liechtenstein' /
 # 'liechtenstein_sup'.
-METHODS = {"rkky": "PristineTiled", "rkky_sup": "SuperpositionDyson",
+METHODS = {"rkky": "SuperpositionDyson", "rkky_sup": "SuperpositionDyson",
            "liechtenstein_sup": "SuperpositionDyson", "liechtenstein": "DFTDevice",
            "frozen": "DFTDevice", "frozen_sup": "SuperpositionDyson"}
 FROZEN_METHODS = {"frozen": "liechtenstein", "frozen_sup": "liechtenstein_sup"}
@@ -1495,7 +1583,8 @@ DEFAULT_PREFACTOR = {m: -1.0 / (2 * np.pi) for m in METHODS}
 
 # Methods with a magnetic reference ('FM', 'AFM' or 'both'): the two-defect DFT file
 # (liechtenstein) or the superposition with defect j reversed (the sup methods).
-REFERENCE_METHODS = ("liechtenstein", "liechtenstein_sup", "rkky_sup", "frozen", "frozen_sup")
+REFERENCE_METHODS = ("liechtenstein", "liechtenstein_sup", "rkky", "rkky_sup", "frozen", "frozen_sup")
+SINGLE_DEFECT_METHODS = ("rkky", "rkky_sup", "liechtenstein_sup", "frozen_sup")
 
 _DEFAULT_REGION = {m: "disjoint" for m in METHODS}
 
@@ -1506,6 +1595,42 @@ _DEFAULT_REGION = {m: "disjoint" for m in METHODS}
 # ===========================================================================
 # Inputs
 # ===========================================================================
+def _lieb_dft_reference(inputs, defect_i, defect_j, n_dist, defect_type, adatom_species,
+                        builder_kwargs, comm=None):
+    """reference='auto' of the DFT methods: Lieb's rule (oj_device.lieb_reference) on the
+    defects detected in the two-defect file (DEVICE_FILES['FM'], else ['AFM']: both have the
+    same geometry). Returns ('FM' | 'AFM', rule text). Rank 0 decides, the others follow."""
+    rank = comm.Get_rank() if comm is not None else 0
+    out, err = None, None
+    if rank == 0:
+        try:
+            if defect_type != "adatom":
+                raise ValueError("reference='auto' uses Lieb's sublattice rule for sp3 defects "
+                                 "(adatoms); for heteroatoms give reference='FM' or 'AFM'")
+            data = load_inputs(inputs)
+            templates = data.get("DEVICE_FILES", {})
+            fill = dict(defect_i=defect_i, defect_j=defect_j, n_dist=n_dist,
+                        system_name=data.get("system_name", "GNR"))
+            files = [templates[k].format(**fill) for k in ("FM", "AFM") if templates.get(k)]
+            if not files:
+                raise ValueError("reference='auto' needs DEVICE_FILES['FM'] or ['AFM'] in the "
+                                 "input file")
+            specs = ojd.detect_adatoms(files[0], species=adatom_species,
+                                       z_thresh=builder_kwargs.get("z_thresh", 0.3),
+                                       axis=builder_kwargs.get("axis", 0), expect=2,
+                                       group_cutoff=builder_kwargs.get("adatom_group_cutoff"))
+            lieb = ojd.lieb_reference(specs)
+            out = (lieb["reference"], lieb["rule"])
+        except Exception as e:          # raised on every rank below
+            err = e
+    if comm is not None and comm.Get_size() > 1:
+        out, err = comm.bcast((out, err if err is None else repr(err)), root=0)
+        if err is not None:
+            raise ValueError(f"reference='auto' failed on rank 0: {err}")
+    elif err is not None:
+        raise err
+    return out
+
 def load_inputs(inputs) -> dict:
     """Read the file list from a .py / .json file or a dict.
 
@@ -1545,7 +1670,7 @@ def _default_results_name(method, defect_i, defect_j, n_dist, downfold, region, 
         name += f"_Sq{radius:.2f}"
     elif region == "disjoint":
         name += f"_disjoint"
-    if method in ("rkky_sup", "liechtenstein_sup", "frozen_sup"):
+    if method in SINGLE_DEFECT_METHODS:
         name += f"_{vertices}"
     if method in FROZEN_METHODS:
         name += f"_rot{frozen_region}"
@@ -1690,8 +1815,7 @@ class ExchangeRun:
     def vertices(self):
         """(Deltas, orbs) used by this run (static part for the Dyson methods)."""
         if self.config["builder"] == "SuperpositionDyson":
-            total = (self.method in ("rkky_sup", "liechtenstein_sup", "frozen_sup")
-                     and self.config["vertices"] == "region")
+            total = self.config["vertices"] == "region"
             static = self.obj.vertex_total if total else self.obj.vertex_own
             return [sps.csr_matrix(D) for D in static], list(self.obj.orbs)
         return self.obj.vertices(FROZEN_METHODS.get(self.method, self.method))
@@ -1718,7 +1842,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                  folder=None, results_name: Optional[str] = None,
                  N_imp: Optional[int] = None, N_buffer: int = 1,
                  adatom_species: str = "H", defect_type: str = "adatom", Z=5,
-                 downfold: bool = False, region: Optional[str] = None, radius: float = 7.5,
+                 downfold: Optional[bool] = None, region: Optional[str] = None, radius: float = 7.5,
                  vertices: str = "region",
                  vertex_downfold: str = "linear", prefactor: Optional[float] = None,
                  align: str = "vb", nk=(1, 0, 0), lead_eta: float = 1e-5,
@@ -1744,7 +1868,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     Dyson system (cached in folder/results_name/Static), 5. kernel on the contour,
     6. results written to folder/results_name.
 
-    method          : 'rkky'              pristine G0, own vertices (PristineTiled)
+    method          : 'rkky'              pristine G0 on the superposition system (same regions
+                                          and vertices as rkky_sup; no adatom vertex term)
                       'rkky_sup'          superposed reference, one spin-averaged G
                       'liechtenstein_sup' ('lkag_sup') superposed reference, LKAG
                       'liechtenstein'     ('lkag') two-defect DFT device, LKAG
@@ -1752,9 +1877,14 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                                           rotation of region i or j (energy curve)
                       'frozen_sup'        same on the superposed reference
     basis           : 'pz1', 'pz', 'pz+dz', 'pz+dpi' (pz, dxz, dyz), 'pz+dpi+dz2[R]' (dz2
-                      only on heavy atoms within R Ang of the anchors, default 5) or 'full'.
-                      Recommended: 'pz+dpi+dz2[5]' (pz+dz to < 0.1 % with 19 % fewer
-                      orbitals in the two-defect H tests).
+                      only on heavy atoms within R Ang of the anchors, default 5),
+                      'pz+dpi+sigma[R]' (s, px, py, dz2 within R: the sigma orbitals of the
+                      puckered sp3 region; recommended for adatoms), R = 'opt' or 'opt:tol'
+                      (R per defect: farthest atom whose local pyramidalization exceeds tol
+                      degrees, default 0.5) or 'full'.
+                      'pz+dpi+dz2[5]' reproduces pz+dz to < 0.1 % with 19 % fewer orbitals;
+                      against the full SZP basis (H adatoms, n_dist 3) 'pz+dpi+sigma[3]' is
+                      0.3-3 % off, 'pz+dpi+dz2[5]' 2.4-3.6 %, 'pz+dpi' 24-67 %.
     n_dist          : cells between the anchors (single-defect methods) / separation
                       label of the two-defect DFT files (DFT methods)
     defect_i/j      : labels of DEFECT_FILES
@@ -1765,8 +1895,14 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     N_imp, N_buffer : device layout of the single-defect builders (None: automatic)
     adatom_species, defect_type, Z : how the defects are found ('adatom' of any element,
                       or 'heteroatom' with Z); a defect may be a group of atoms
-    downfold        : fold the adatoms into their carbons (rkky, rkky_sup,
-                      liechtenstein_sup, frozen_sup); exact (Loewdin partitioning)
+    downfold        : fold the adatoms into their carbons (rkky_sup, liechtenstein_sup,
+                      frozen_sup); exact (Loewdin partitioning). None (default): True for
+                      adatoms in the single-defect methods, False otherwise (DFT devices keep
+                      the adatoms explicit; heteroatoms have nothing to fold). False with
+                      adatoms REMOVES them from the superposed reference (warning): the anchor
+                      pz is then not taken out of the pi system. rkky: no adatom term (G0 does
+                      not couple the adatom); downfold only shapes the regions so that all
+                      single-defect methods share them.
     region, radius  : vertex region, default 'disjoint' (each atom to one defect by
                       region_assign, kept if its weight >= region_wmin; no distance cutoff).
                       'radius' / 'square' / 'atom_mask' are accepted but must not overlap.
@@ -1774,17 +1910,24 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                       the only rule of the two-defect DFT devices)
     region_weight, region_wmin : 'delta' (||H_up - H_dn||_aa, eV; default 1e-3 = 1 meV,
                       recommended) or 'mulliken' (|m_a|, muB; fast option 1e-3)
-    vertices        : superposition methods: 'region' (default: total Delta of each region)
-                      or 'own' (own single-defect Delta; testing)
-    vertex_downfold : rkky_sup with downfold: 'linear' (default) or 'full'
+    vertices        : single-defect methods (rkky, rkky_sup, liechtenstein_sup, frozen_sup):
+                      'region' (default: total Delta of the superposed pair in each region, the
+                      whole region rotates - LKAG/DFT definition) or 'own' (own single-defect
+                      Delta, independent insertions - textbook RKKY). Each run prints the model
+                      and warns when it is not the most physical one for the method
+                      (vertex_model). The DFT methods have only 'region'.
+    vertex_downfold : rkky_sup with downfold: 'linear' (default, second order, exact) or 'full'
+                      (warns: O(Delta^3) beyond the order of rkky_sup)
     vertex          : 'full' (default: region block of H_up - H_dn) or 'onsite' (atomic
                       blocks only, TB2J-style; not with downfolding)
     prefactor       : default -1/(2 pi): J = (E_FM - E_AFM)/2, J < 0 FM
     reference       : magnetic reference of liechtenstein, liechtenstein_sup, rkky_sup and
                       the frozen methods: 'FM' (default), 'AFM' (DFT: DEVICE_FILES['AFM'];
                       superposition: defect j reversed; the kernel sign is flipped so that J
-                      keeps the convention), 'auto' (superposition: Lieb's rule, FM on the
-                      same sublattice, AFM on opposite ones) or 'both': two INDEPENDENT runs,
+                      keeps the convention), 'auto' (Lieb's rule for adatoms: FM on the same
+                      sublattice, AFM on opposite ones; groups by the sign of n_A - n_B.
+                      Superposition: defect j reversed or not; DFT methods incl. periodic:
+                      the FM or AFM file, identical to the explicit run) or 'both': two INDEPENDENT runs,
                       returned as ReferenceRuns (J_FM, J_AFM), results in two folders.
                       NOTE: combining them is left to the user. For E = J' c + B c^2:
                       J' = (J_FM + J_AFM)/2 (bilinear, compare with the DFT energies) and
@@ -1833,12 +1976,23 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     reference = str(reference).upper() if str(reference).lower() != "both" else "both"
     if reference not in ("FM", "AFM", "AUTO", "both"):
         raise ValueError("reference must be 'FM', 'AFM', 'both' or 'auto'")
+    if vertices not in ("region", "own"):
+        raise ValueError("vertices must be 'region' or 'own'")
+    if vertices == "own" and method not in SINGLE_DEFECT_METHODS:
+        raise ValueError(f"vertices='own' needs single-defect calculations ({SINGLE_DEFECT_METHODS}); "
+                         f"{method} uses the two-defect DFT device, whose splitting cannot be "
+                         "split by owner (only 'region')")
     if method not in REFERENCE_METHODS and reference != "FM":
         raise ValueError(f"reference='AFM'/'both'/'auto' is available for {REFERENCE_METHODS}; "
                          f"{method} does not depend on the magnetic reference")
-    if reference == "AUTO" and method == "liechtenstein":
-        raise ValueError("reference='auto' is for the single-defect methods (rkky_sup, "
-                         "liechtenstein_sup); liechtenstein takes the 'FM' or 'AFM' DFT file")
+    lieb_rule = None
+    if reference == "AUTO" and METHODS[method] == "DFTDevice":
+        # DFT methods (liechtenstein, frozen, periodic): Lieb's rule on the two-defect file
+        # picks the ground-state file, DEVICE_FILES['FM'] or ['AFM']; the run is then
+        # exactly the explicit 'FM' / 'AFM' run (same names, same results)
+        reference, lieb_rule = _lieb_dft_reference(
+            inputs, defect_i, defect_j, n_dist, defect_type, adatom_species,
+            builder_kwargs or {}, comm)
     if periodic and method != "liechtenstein":
         raise ValueError("periodic=True is available for liechtenstein only")
     if cell_resolved and not periodic:
@@ -1846,8 +2000,22 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     if method in FROZEN_METHODS and frozen_region not in ("i", "j"):
         raise ValueError("frozen_region must be 'i' or 'j'")
     vertex = ojd.check_vertex(vertex)
+    superposition_adatoms = (defect_type == "adatom" and method in SINGLE_DEFECT_METHODS
+                             and not periodic)
+    if downfold is None:
+        # Explicit split (8 Dec 2026): the adatom's spin-averaged Hamiltonian is part of the
+        # chemical reference (Sigma_A[H_avg] in G_V) and its splitting part of the vertex; both
+        # are evaluated on the carbons by exact Loewdin folding. Removing the adatom instead
+        # would leave the anchor pz in the pi system (no midgap state in the reference).
+        downfold = superposition_adatoms
+    elif not downfold and superposition_adatoms and method != "rkky":
+        warnings.warn(f"{method} with downfold=False REMOVES the adatoms from the superposed "
+                      "reference: their chemical scattering (the anchor pz taken out of the pi "
+                      "system) is lost and only their effect on the carbons in V_x, Delta_x "
+                      "remains. downfold=True (default) is exact.", stacklevel=2)
     if vertex == "onsite" and downfold:
-        raise ValueError("vertex='onsite' is not available with downfolded adatoms")
+        raise ValueError("vertex='onsite' is not available with downfolded adatoms "
+                         "(set downfold=False explicitly)")
     if reference == "both":
         runs = {}
         for ref in ("FM", "AFM"):
@@ -1990,6 +2158,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         else:
             extra["assign"] = region_assign or "dominant"
         if builder_name == "PristineTiled":
+            print("Old version: use Superposition Dyson")
             builder = PristineTiled(H_0, specs, n_dist, basis=basis, N_imp=N_imp, N_buffer=N_buffer,
                                     region=region, radius=radius, downfold=downfold, **extra)
         elif builder_name == "SuperpositionDyson":
@@ -2056,7 +2225,10 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                           "J = (E_FM - E_AFM)/2" if used == "AFM" else "")))
         prefactor_eff = prefactor * signs[0] * signs[1]
     elif reference == "AFM":
-        header.append(("Reference", "AFM (AFM DFT file, prefactor sign flipped: J = (E_FM - E_AFM)/2)"))
+        header.append(("Reference", "AFM (AFM DFT file, prefactor sign flipped: J = (E_FM - E_AFM)/2)"
+                       + (f"; {lieb_rule}" if lieb_rule else "")))
+    elif lieb_rule:
+        header.append(("Reference", f"FM (FM DFT file); {lieb_rule}"))
     if method == "frozen":
         result = calculate_frozen_energy(
             **obj.exchange_kwargs(build_method), energies=contour["En"],
@@ -2113,6 +2285,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                   radius=radius, vertices=vertices,
                   vertex_downfold=vertex_downfold, prefactor=prefactor_eff, align=align,
                   reference=reference, periodic=bool(periodic),
+                  reference_rule=(obj.info.get("reference_rule")
+                                  if builder_name == "SuperpositionDyson" else lieb_rule),
                   reference_used=(obj.info.get("reference", reference)
                                   if builder_name == "SuperpositionDyson" else reference),
                   spin_signs=list(signs),

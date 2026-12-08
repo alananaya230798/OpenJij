@@ -806,7 +806,7 @@ def load_build(path, key, verbose: bool = True) -> Optional[dict]:
 def _vertices(obj, method):
     """Static vertices (sparse) and their device orbitals, for the Delta files."""
     if hasattr(obj, "vertex_own"):                       # DysonSystem
-        total = method == "liechtenstein_sup" and obj.info.get("vertices", "own") == "region"
+        total = obj.info.get("vertices", "region") == "region"     # every Dyson method
         Ds = obj.vertex_total if total else obj.vertex_own
         return [sparse.csr_matrix(D) for D in Ds], [np.asarray(o, dtype=np.int64) for o in obj.orbs]
     Ds, os_ = obj.vertices(method)

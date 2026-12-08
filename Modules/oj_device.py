@@ -4,7 +4,8 @@ Everything needed to go from DFT files (SIESTA .fdf/.TSHS, read with sisl) to th
 on which the exchange is computed:
 
   Hamiltonians and bases  read_hamiltonian (sparsity cleanup, fixed-spin-moment correction),
-                          prepare_spin_basis / prune_ham (pz, pz+dpi, pz+dpi+dz2[R], ...)
+                          prepare_spin_basis / prune_ham (pz, pz+dpi, pz+dpi+dz2[R],
+                          pz+dpi+sigma[R], local radius from the puckering [opt], ...)
   Defects                 Adatom (one adatom or a group, any element), Heteroatom
                           (substitution, one atom or a cluster), detect_adatoms /
                           detect_heteroatoms, auto_spec, load_defects
@@ -249,40 +250,82 @@ def get_Delta_orbital_atoms(
 # 'pz'           all pz
 # 'pz+dz'        pz + dxz + dyz + dz2
 # 'pz+dpi'       pz + dxz + dyz (the pi-like d orbitals)
-# 'pz+dpi+dz2'   pz + dxz + dyz everywhere, dz2 only on heavy atoms within DZ2_RADIUS (xy)
-#                of a defect anchor; 'pz+dpi+dz2[R]' sets the radius R (Ang).
-#                In a flat sp2 host dz2 is decoupled from pz/dxz/dyz by mirror symmetry,
-#                so it is only needed where the adatom puckers the lattice. Two-defect
-#                H-adatom tests (n_dist=3): R = 5-8 Ang reproduces pz+dz to < 0.1 %
-#                (FM and AFM references) with 19 % fewer orbitals; dz2 on the anchor
-#                alone is 22 % off for H0-H1.
+# Local bases: pz + dxz + dyz everywhere (odd under the ribbon plane: the pi system) plus a
+# LOCAL SET of plane-even orbitals on the heavy atoms near each defect anchor:
+# 'pz+dpi+dz2'   local set {dz2}
+# 'pz+dpi+sigma' local set {2s, 2px, 2py, dz2} (the sigma-like orbitals of the sp3 anchor)
+#                '[R]' sets the radius R (Ang, in-plane distance from the anchor), default
+#                DZ2_RADIUS; '[opt]' takes R per defect from the puckering: the largest
+#                in-plane distance from the anchor of a heavy atom whose local
+#                pyramidalization exceeds PUCKER_TOL degrees ('[opt:1]' sets it; see
+#                pyramidalization: the tilt of an atom's bonds out of the plane of its
+#                neighbours, 0 for sp2, 19.47 deg for sp3). H on the 11-AGNR: anchor 14.1,
+#                first shell 2.6-2.8, then <= 1.3 deg decaying with noise; 0.5 deg gives
+#                R = 3.84 Ang (anchor + 4 shells) in the single- and two-defect files.
+#   Physics: in a flat sp2 host the plane-even orbitals (s, px, py, dz2, dxy, dx2-y2) are
+#   decoupled from the pi orbitals by the mirror symmetry z -> -z, so pz + dxz + dyz is
+#   exact there. An adatom makes its host carbon sp3 and puckers the lattice (here up to
+#   0.48 Ang): the mirror symmetry is broken locally and the C-H bond needs plane-even
+#   orbitals. Two-defect H-adatom tests (11-AGNR, n_dist = 3, FM and AFM references,
+#   against the full SZP basis): pz + dxz + dyz alone is 24-67 % off; dz2 alone (any R)
+#   2.4-3.6 %; s + px + py without dz2 1.2-4.6 %; the sigma set within 3 Ang 0.3-3.2 %
+#   (H0-H1 0.3-0.6 %), converged in R from the third neighbour shell (2.84 Ang): R = 2.6
+#   is 0.3-0.6 % from the converged J, R = 3, 3.84 ('[opt]'), 5 agree to 0.15 %; dxy and
+#   dx2-y2 change nothing (7 Dec 2026, tests/Sigma_basis_tests.ipynb). The rest is the edge H
+#   atoms, which these bases do not keep (their 2p orbitals couple to the edge pi system).
+#   rkky (pristine G0) does not depend on the local set at all: in the flat host G0 never
+#   connects a local orbital to the other defect.
 # 'full'         every atom and orbital
-BASES = ("pz1", "pz", "pz+dz", "pz+dpi", "pz+dpi+dz2", "full")
+BASES = ("pz1", "pz", "pz+dz", "pz+dpi", "pz+dpi+dz2", "pz+dpi+sigma", "full")
+
+# (l, m) of the local set of each local basis (sisl real harmonics: p m=-1 py, 0 pz, 1 px;
+# d m=-2 dxy, -1 dyz, 0 dz2, 1 dxz, 2 dx2-y2)
+LOCAL_SETS = {"pz+dpi+dz2": frozenset({(2, 0)}),
+              "pz+dpi+sigma": frozenset({(0, 0), (1, -1), (1, 1), (2, 0)})}
 
 DZ2_RADIUS = 5.0          # Ang; between the 4.92 and 5.11 Ang neighbour shells of graphene
+PUCKER_TOL = 0.5          # degrees; '[opt]': atoms whose pyramidalization exceeds this
+OPT_RADIUS_MAX = 12.0     # Ang; '[opt]' ignores puckered atoms farther than this
 
-_LOCAL_RE = re.compile(r"pz\+dpi\+dz2(?:\[([0-9]*\.?[0-9]+)\])?")
+_LOCAL_RE = re.compile(r"(pz\+dpi\+(?:dz2|sigma))(?:\[(opt(?::[0-9]*\.?[0-9]+)?|[0-9]*\.?[0-9]+)\])?")
 
 def parse_basis(basis):
-    """(name, radius) of a basis string; radius is None except for 'pz+dpi+dz2'."""
+    """(name, radius) of a basis string. radius is None for the global bases; for the local
+    bases ('pz+dpi+dz2', 'pz+dpi+sigma') a float (Ang) or ('opt', tol) for '[opt]' (tol in
+    degrees of pyramidalization, default PUCKER_TOL)."""
     b = str(basis).lower().replace(" ", "")
     m = _LOCAL_RE.fullmatch(b)
     if m:
-        return "pz+dpi+dz2", (float(m.group(1)) if m.group(1) else DZ2_RADIUS)
+        name, r = m.group(1), m.group(2)
+        if r is None:
+            return name, DZ2_RADIUS
+        if r.startswith("opt"):
+            return name, ("opt", float(r.split(":")[1]) if ":" in r else PUCKER_TOL)
+        return name, float(r)
     if b == "all":
         b = "full"
     if b not in BASES:
-        raise ValueError(f"Invalid basis '{basis}'. Use one of {BASES} or 'pz+dpi+dz2[R]'")
+        raise ValueError(f"Invalid basis '{basis}'. Use one of {BASES}, 'pz+dpi+dz2[R]', "
+                         "'pz+dpi+sigma[R]' or '[opt]' in place of R")
     return b, None
 
 def is_local_basis(basis) -> bool:
-    """True for 'pz+dpi+dz2' / 'pz+dpi+dz2[R]' (dz2 only near the defect anchors)."""
-    return parse_basis(basis)[0] == "pz+dpi+dz2"
+    """True for the local bases 'pz+dpi+dz2[...]' and 'pz+dpi+sigma[...]'."""
+    return parse_basis(basis)[0] in LOCAL_SETS
+
+def local_set(basis) -> frozenset:
+    """(l, m) of the local set of a local basis (empty for the other bases)."""
+    return LOCAL_SETS.get(parse_basis(basis)[0], frozenset())
 
 def host_basis(basis) -> str:
-    """Basis to prune the pristine cell with: the local basis needs dz2 everywhere in the
-    host ('pz+dz'); the builders remove it away from the anchors and in the electrodes."""
-    return "pz+dz" if is_local_basis(basis) else parse_basis(basis)[0]
+    """Basis to prune the pristine cell with: a local basis needs its local set everywhere
+    in the host (the builders remove it away from the anchors and in the electrodes).
+    'pz+dpi+dz2' -> 'pz+dz' (same orbitals); 'pz+dpi+sigma' -> itself, with the local set
+    on every atom (prune_ham calls _basis_orbitals with local=True)."""
+    name = parse_basis(basis)[0]
+    if name == "pz+dpi+dz2":
+        return "pz+dz"
+    return name
 
 def find_dz2_centres(H, z_thresh: float = 0.3, bond: float = 1.6):
     """Automatic centres of the local dz2 set (atom indices of H): the heavy atom bonded to
@@ -302,19 +345,142 @@ def find_dz2_centres(H, z_thresh: float = 0.3, bond: float = 1.6):
             cen.add(int(heavy[np.argmin(d)]))
     return sorted(cen)
 
-def local_dz2_atoms(H, radius: float = DZ2_RADIUS, centres=None):
-    """Heavy atoms of H (indices of H) within `radius` (in-plane xy distance, Ang) of a centre.
-    centres: atom indices of H; None -> find_dz2_centres(H)."""
+def plane_displacements(geometry):
+    """Out-of-plane displacement (Ang) of every heavy atom from the ribbon plane: a robust
+    least-squares plane z = a x + b y + c through the heavy atoms (atoms more than 0.05 Ang
+    off are excluded and the plane refitted, so the puckered region does not tilt it).
+    Returns (heavy atom indices, displacements)."""
+    g = geometry.geometry if hasattr(geometry, "geometry") else geometry
+    heavy = _heavy(g)
+    xyz = np.asarray(g.xyz)[heavy]
+    A = np.c_[xyz[:, 0], xyz[:, 1], np.ones(len(heavy))]
+    keep = np.ones(len(heavy), bool)
+    for _ in range(4):
+        coef, *_ = np.linalg.lstsq(A[keep], xyz[keep, 2], rcond=None)
+        d = xyz[:, 2] - A @ coef
+        new = np.abs(d) < 0.05
+        if new.sum() < 3 or np.array_equal(new, keep):
+            break
+        keep = new
+    return heavy, d / np.sqrt(1.0 + coef[0] ** 2 + coef[1] ** 2)
+
+def _xy_dist(xyz, cxyz, periodic=None):
+    """In-plane distances (n_atoms, n_centres); periodic=(axis, L): minimum image along
+    that axis (periodic cells)."""
+    d = np.asarray(xyz)[:, None, :2] - np.asarray(cxyz)[None, :, :2]
+    if periodic is not None and int(periodic[0]) < 2:
+        ax, L = int(periodic[0]), float(periodic[1])
+        d[..., ax] -= L * np.round(d[..., ax] / L)
+    return np.linalg.norm(d, axis=2)
+
+def pyramidalization(geometry, bond: float = 1.75):
+    """Local puckering of every heavy atom: the mean angle (degrees) between its bonds and
+    the plane through its three bonded neighbours (heavy atoms and passivating H; adatoms are
+    not neighbours, so the anchor of an adatom is measured on its three carbons). 0 for a
+    planar sp2 atom, 19.47 for an ideal sp3 atom; a uniformly bent or tilted ribbon gives
+    ~0, unlike the displacement from a global plane. Neighbours across the cell boundary
+    are found through the images of the periodic directions (nsc > 1). Atoms with other
+    than three neighbours get 0. Returns (heavy atom indices, angles)."""
+    g = geometry.geometry if hasattr(geometry, "geometry") else geometry
+    xyz = np.asarray(g.xyz)
+    heavy = _heavy(g)
+    ok = ~adatom_mask(g)
+    shifts = [np.zeros(3)]
+    for ax in range(3):
+        if int(g.nsc[ax]) > 1:
+            shifts = [s + k * np.asarray(g.cell[ax]) for s in shifts for k in (-1, 0, 1)]
+    ext = np.concatenate([xyz[ok] + s for s in shifts])
+    tree = cKDTree(ext)
+    ang = np.zeros(len(heavy))
+    for k, a in enumerate(heavy):
+        nb = [b for b in tree.query_ball_point(xyz[a], bond)
+              if np.linalg.norm(ext[b] - xyz[a]) > 1e-3]
+        if len(nb) != 3:
+            continue
+        p = ext[nb]
+        n = np.cross(p[1] - p[0], p[2] - p[0])
+        n /= np.linalg.norm(n)
+        u = p - xyz[a]
+        u /= np.linalg.norm(u, axis=1)[:, None]
+        ang[k] = float(np.degrees(np.arcsin(np.clip(np.abs(u @ n), 0, 1))).mean())
+    return heavy, ang
+
+def pucker_radii(geometry, centres, tol: float = PUCKER_TOL, periodic=None) -> List[float]:
+    """'[opt]' radius of each centre: the largest in-plane distance from the centre of a
+    heavy atom whose pyramidalization exceeds `tol` degrees, each puckered atom assigned
+    to its nearest centre; puckered atoms farther than OPT_RADIUS_MAX from every centre are
+    ignored. 0 for a flat defect (the centre only).
+    periodic=(axis, L): minimum-image distances along that axis (periodic cell)."""
+    g = geometry.geometry if hasattr(geometry, "geometry") else geometry
+    centres = [int(c) for c in np.atleast_1d(centres)]
+    heavy, ang = pyramidalization(g)
+    disp = heavy[ang > tol]
+    radii = [0.0] * len(centres)
+    if disp.size == 0 or not centres:
+        return radii
+    dist = _xy_dist(np.asarray(g.xyz)[disp], np.asarray(g.xyz)[centres], periodic)
+    near = np.argmin(dist, axis=1)
+    for k, (dk, nk) in enumerate(zip(dist, near)):
+        if dk[nk] <= OPT_RADIUS_MAX:
+            radii[nk] = max(radii[nk], float(dk[nk]))
+    return radii
+
+# (l, m) of s, px, py: on an edge carbon without its passivating H (the bases drop the edge
+# H atoms) they form an sp2 dangling bond at E_F, so local sets with them skip edge carbons
+_SP2_SIGMA = frozenset({(0, 0), (1, -1), (1, 1)})
+
+def edge_carbons(geometry, bond: float = 1.25) -> set:
+    """Heavy atoms bonded (< bond Ang) to an in-plane passivating H (not an adatom)."""
+    g = geometry.geometry if hasattr(geometry, "geometry") else geometry
+    Z = np.asarray(g.atoms.Z)
+    edge_h = np.flatnonzero((Z == 1) & ~adatom_mask(g))
+    heavy = _heavy(g)
+    if edge_h.size == 0 or heavy.size == 0:
+        return set()
+    d = np.linalg.norm(np.asarray(g.xyz)[heavy][:, None, :] - np.asarray(g.xyz)[edge_h][None, :, :], axis=2)
+    return {int(a) for a in heavy[(d < bond).any(axis=1)]}
+
+def local_atoms_radii(H, radius=DZ2_RADIUS, centres=None, periodic=None, lset=None):
+    """Heavy atoms of H (indices of H) carrying the local set, and the radius used for each
+    centre. radius: float (Ang, in-plane distance from a centre) or ('opt', tol) (radius
+    of each centre from the puckering, pucker_radii). centres: atom indices of H; None ->
+    find_dz2_centres(H) (the heavy atom under each adatom, non-carbon heavy atoms).
+    periodic=(axis, L): minimum-image distances along that axis (periodic cell).
+    lset: the local set; if it holds s, px or py the edge carbons are skipped (their H is
+    not in the basis: dangling sp2 bond). Needs the geometry WITH the edge H atoms."""
     g = H.geometry if hasattr(H, "geometry") else H
     centres = find_dz2_centres(g) if centres is None else [int(c) for c in np.atleast_1d(centres)]
     if len(centres) == 0:
-        return set()
+        return set(), []
+    if isinstance(radius, tuple):
+        radii = pucker_radii(g, centres, radius[1], periodic)
+    else:
+        radii = [float(radius)] * len(centres)
     heavy = np.isin(np.asarray(g.atoms.Z), (5, 6, 7, 8, 9))
-    d = np.linalg.norm(g.xyz[:, None, :2] - g.xyz[centres][None, :, :2], axis=2).min(axis=1)
-    return set(np.flatnonzero(heavy & (d <= radius + 1e-6)).tolist())
+    d = _xy_dist(g.xyz, g.xyz[centres], periodic)
+    inside = (d <= np.asarray(radii)[None, :] + 1e-6).any(axis=1)
+    local = set(np.flatnonzero(heavy & inside).tolist())
+    if lset is not None and set(lset) & _SP2_SIGMA:
+        local -= edge_carbons(g)
+    return local, radii
+
+def local_dz2_atoms(H, radius=DZ2_RADIUS, centres=None, lset=None):
+    """Heavy atoms of H (indices of H) carrying the local set (radius: Ang or ('opt', tol)).
+    Name kept from the dz2-only version; see local_atoms_radii."""
+    return local_atoms_radii(H, radius, centres, lset=lset)[0]
+
+def format_radius(radius) -> str:
+    """'5 Ang' or 'opt (pyramidalization > 0.5 deg)'."""
+    if isinstance(radius, tuple):
+        return f"opt (pyramidalization > {radius[1]:g} deg)"
+    return f"{radius:g} Ang"
 
 def _is_dz2(orb):
     return orb.l == 2 and orb.m == 0
+
+def _in_set(orb, lset) -> bool:
+    """True if the orbital's (l, m) is in the local set lset."""
+    return (int(orb.l), int(orb.m)) in lset
 
 def _heavy(g):
     return np.flatnonzero(np.isin(np.asarray(g.atoms.Z), (5, 6, 7, 8, 9)))
@@ -333,21 +499,24 @@ def map_atoms_xy(geom_from, anchor_from, geom_to, anchor_to, atoms, tol=0.1):
         out[int(anchor_from)] = int(anchor_to)       # the anchors define the translation
     return out
 
-def dz2_atoms_from_host(geom_def, def_anchor, host, host_anchor, tol=0.1):
+def dz2_atoms_from_host(geom_def, def_anchor, host, host_anchor, tol=0.1,
+                        lset=LOCAL_SETS["pz+dpi+dz2"]):
     """ORIGINAL heavy atoms of a defect file that land (map_atoms_xy) on host atoms carrying
-    dz2. With the local dz2 basis this makes the defect file and the host (device) agree
-    atom by atom, whatever small relaxation the defect file has near the radius."""
+    the local set `lset` (default dz2). With a local basis this makes the defect file and the
+    host (device) agree atom by atom, whatever small relaxation the defect file has near the
+    radius."""
     gh = host.geometry if hasattr(host, "geometry") else host
-    host_dz2 = {int(ia) for ia in _heavy(gh) if any(_is_dz2(o) for o in gh.atoms[ia].orbitals)}
-    if not host_dz2:
+    host_loc = {int(ia) for ia in _heavy(gh) if any(_in_set(o, lset) for o in gh.atoms[ia].orbitals)}
+    if not host_loc:
         return set()
     m = map_atoms_xy(geom_def, def_anchor, gh, host_anchor, _heavy(geom_def), tol)
-    return {a for a, h in m.items() if h in host_dz2}
+    return {a for a, h in m.items() if h in host_loc}
 
-def trim_dz2(H, keep_atoms=()):
-    """Remove the dz2 orbitals of every heavy atom of H except keep_atoms (indices of H).
-    Used for the local dz2 basis: host cells (dz2 kept near the device anchors) and
-    electrodes (no dz2). Other orbitals and non-heavy atoms are untouched."""
+def trim_local(H, keep_atoms=(), lset=LOCAL_SETS["pz+dpi+dz2"]):
+    """Remove the local-set orbitals (lset: (l, m), default dz2) of every heavy atom of H
+    except keep_atoms (indices of H). Used for the local bases: host cells (local set kept
+    near the device anchors) and electrodes (none). Other orbitals and non-heavy atoms are
+    untouched."""
     keep_atoms = set(int(a) for a in keep_atoms)
     heavy = np.isin(np.asarray(H.atoms.Z), (5, 6, 7, 8, 9))
     groups = defaultdict(list)
@@ -355,7 +524,7 @@ def trim_dz2(H, keep_atoms=()):
     for ia in range(H.na):
         orbs = H.atoms[ia].orbitals
         if heavy[ia] and ia not in keep_atoms:
-            sel = tuple(io for io, o in enumerate(orbs) if not _is_dz2(o))
+            sel = tuple(io for io, o in enumerate(orbs) if not _in_set(o, lset))
         else:
             sel = tuple(range(len(orbs)))
         removed += len(orbs) - len(sel)
@@ -369,13 +538,22 @@ def trim_dz2(H, keep_atoms=()):
     H_new.reduce()
     return H_new
 
+def trim_dz2(H, keep_atoms=()):
+    """trim_local for the dz2 local set (kept for existing scripts)."""
+    return trim_local(H, keep_atoms, LOCAL_SETS["pz+dpi+dz2"])
+
+def has_local(H, lset=LOCAL_SETS["pz+dpi+dz2"]) -> bool:
+    """True if every heavy atom of H carries every orbital of the local set lset."""
+    heavy = _heavy(H.geometry)
+    return all(lset <= {(int(o.l), int(o.m)) for o in H.atoms[ia].orbitals} for ia in heavy)
+
 def has_dz2(H) -> bool:
     """True if every heavy atom of H carries a dz2 orbital."""
-    heavy = np.flatnonzero(np.isin(np.asarray(H.atoms.Z), (5, 6, 7, 8, 9)))
-    return all(any(_is_dz2(o) for o in H.atoms[ia].orbitals) for ia in heavy)
+    return has_local(H, LOCAL_SETS["pz+dpi+dz2"])
 
 def _basis_orbitals(atom, name, local):
-    """Indices of the orbitals of one heavy atom kept by basis `name` (local: has dz2)."""
+    """Indices of the orbitals of one heavy atom kept by basis `name` (local: the atom
+    carries the local set of a local basis)."""
     pz = [io for io, o in enumerate(atom.orbitals) if o.l == 1 and o.m == 0]
     dpi = [io for io, o in enumerate(atom.orbitals) if o.l == 2 and o.m in (-1, 1)]
     dz2 = [io for io, o in enumerate(atom.orbitals) if _is_dz2(o)]
@@ -385,8 +563,9 @@ def _basis_orbitals(atom, name, local):
         return sorted(pz + dpi + dz2)
     if name == "pz+dpi":
         return sorted(pz + dpi)
-    if name == "pz+dpi+dz2":
-        return sorted(pz + dpi + (dz2 if local else []))
+    if name in LOCAL_SETS:
+        loc = [io for io, o in enumerate(atom.orbitals) if _in_set(o, LOCAL_SETS[name])] if local else []
+        return sorted(set(pz + dpi + loc))
     raise ValueError(name)
 
 def prepare_spin_basis(H, basis="pz", remove_atoms=(), keep_orbitals=(), extra_basis="s",
@@ -399,7 +578,8 @@ def prepare_spin_basis(H, basis="pz", remove_atoms=(), keep_orbitals=(), extra_b
     H : sisl.Hamiltonian
         Spin-polarized Hamiltonian from SIESTA/TranSiesta.
     basis : str
-        'pz1', 'pz', 'pz+dz', 'pz+dpi', 'pz+dpi+dz2' (or 'pz+dpi+dz2[R]'), or 'full'.
+        'pz1', 'pz', 'pz+dz', 'pz+dpi', 'full', or a local basis 'pz+dpi+dz2[R]',
+        'pz+dpi+sigma[R]' (R in Ang, or 'opt' / 'opt:tol': radius from the puckering).
     remove_atoms : sequence of int
         Original atom indices to remove (e.g., H atoms for RKKY/downfolding).
     keep_orbitals : sequence of int or dict
@@ -408,12 +588,13 @@ def prepare_spin_basis(H, basis="pz", remove_atoms=(), keep_orbitals=(), extra_b
     extra_basis : str
         Orbital label for extra atoms supplied as a sequence.
     dz2_centres : sequence of int, optional
-        'pz+dpi+dz2' only: ORIGINAL atom indices around which dz2 is kept (the defect
-        anchors). None -> find_dz2_centres(H) (heavy atom under each out-of-plane
-        adatom, and non-carbon heavy atoms). The builders pass the spec anchors.
+        Local bases only: ORIGINAL atom indices around which the local set (dz2, or
+        s + px + py + dz2 for sigma) is kept (the defect anchors). None ->
+        find_dz2_centres(H) (heavy atom under each out-of-plane adatom, and non-carbon
+        heavy atoms). The builders pass the spec anchors.
     dz2_atoms : sequence of int, optional
-        'pz+dpi+dz2' only: explicit ORIGINAL atom indices carrying dz2 (overrides
-        dz2_centres). The builders use it to match a defect file to its host
+        Local bases only: explicit ORIGINAL atom indices carrying the local set
+        (overrides dz2_centres). The builders use it to match a defect file to its host
         (dz2_atoms_from_host).
 
     Returns
@@ -423,12 +604,12 @@ def prepare_spin_basis(H, basis="pz", remove_atoms=(), keep_orbitals=(), extra_b
         Original atom index for each atom in H_new (in the same order).
     """
     basis, dz2_radius = parse_basis(basis)
-    if basis != "pz+dpi+dz2":
+    if basis not in LOCAL_SETS:
         local_dz2 = set()
     elif dz2_atoms is not None:
         local_dz2 = set(int(a) for a in dz2_atoms)
     else:
-        local_dz2 = local_dz2_atoms(H, dz2_radius, dz2_centres)
+        local_dz2 = local_dz2_atoms(H, dz2_radius, dz2_centres, LOCAL_SETS[basis])
 
     # Original atoms to remove, including adatoms explicitly downfolded elsewhere.
     removed = np.asarray(list(remove_atoms), dtype=int)
@@ -640,7 +821,7 @@ def extract_single_Delta(
     extra_basis="s",         # NEW: orbital label for listed adatoms
     radius=3.5,             # Angstrom; radius or square half-side
     atom_mask=None,         # NEW: original SP atom indices for region='atom_mask'
-    dz2_atoms=None,         # local dz2 basis: ORIGINAL atoms with dz2 (None: from the host)
+    dz2_atoms=None,         # local basis: ORIGINAL atoms with the local set (None: from the host)
     verbose=False,          # print the selection (the builders report the vertices)
 ):
     """
@@ -668,8 +849,9 @@ def extract_single_Delta(
 
     # 2. Apply basis selection (NEW: optionally retain adatom orbitals)
     if is_local_basis(basis) and dz2_atoms is None:
-        # dz2 exactly on the atoms that land on host atoms carrying dz2
-        dz2_atoms = dz2_atoms_from_host(H_sp.geometry, defect_anchor, H_host, host_anchor, tol)
+        # local set exactly on the atoms that land on host atoms carrying it
+        dz2_atoms = dz2_atoms_from_host(H_sp.geometry, defect_anchor, H_host, host_anchor, tol,
+                                        lset=local_set(basis))
     H_def, original_atoms = prepare_spin_basis(
         H_sp, basis=basis, remove_atoms=adatom_atoms,
         keep_orbitals=keep_orbitals, extra_basis=extra_basis, dz2_atoms=dz2_atoms,
@@ -795,9 +977,10 @@ def prune_ham(
         'pz'     : all pz orbitals
         'pz+dz'  : all pz, dxz, dyz, dz2 orbitals
         'pz+dpi' : all pz, dxz, dyz orbitals
-        'pz+dpi+dz2' / 'pz+dpi+dz2[R]' : the pristine cell has no anchor; it is returned
-                   WITH dz2 on every atom (as 'pz+dz'): the builders keep dz2 only within
-                   R of the device anchors and remove it from the electrodes (trim_dz2).
+        'pz+dpi+dz2[R]' / 'pz+dpi+sigma[R]' (R or 'opt') : the pristine cell has no
+                   anchor; it is returned WITH the local set (dz2; s, px, py, dz2) on every
+                   atom: the builders keep it only near the device anchors and remove it
+                   from the electrodes (trim_local).
         'full'   : retain all atoms and orbitals
 
     align : str
@@ -835,7 +1018,7 @@ def prune_ham(
     # 1. Read Hamiltonian
     H_0_DFT = read_hamiltonian(H_PRISTINE_FILE)
     basis_in = basis
-    basis = host_basis(basis)            # local dz2 basis -> pz+dz host (trimmed by the builders)
+    basis = host_basis(basis)            # local basis -> local set everywhere (trimmed by the builders)
     align = align.lower()
     valid_align = ("none", "manual", "vb", "cb")
     if align not in valid_align:
@@ -931,8 +1114,15 @@ def prune_ham(
         H_0.reduce()
         if H_0.no != expected_no:
             raise RuntimeError(f"Expected {expected_no} orbitals, got {H_0.no}")
-    # 3. Energy alignment (unchanged)
+    # 3. Energy alignment
+    # Local bases: the band edges are taken from the electrode basis (local set removed,
+    # pz + dxz + dyz). With s, px, py on every carbon and no edge H, the pruned cell has
+    # sp2 dangling bonds at E_F that would be taken as the band edge; the shift is then
+    # applied to the full host cell (one uniform H -> H + shift S).
     eshift = 0.0
+    H_edge = H_0
+    if align in ("vb", "cb") and is_local_basis(basis_in):
+        H_edge = trim_local(H_0, (), LOCAL_SETS[parse_basis(basis_in)[0]])
     if align == "none":
         print("No shift applied")
     elif align == "manual":
@@ -940,13 +1130,13 @@ def prune_ham(
     elif align == "vb":
         tmp = H_0_DFT.eigh()
         en_dft = tmp[tmp < 0].max()
-        tmp = H_0.eigh()
+        tmp = H_edge.eigh()
         en_tb = tmp[tmp < 0].max()
         eshift = en_dft - en_tb
     elif align == "cb":
         tmp = H_0_DFT.eigh()
         en_dft = tmp[tmp > 0].min()
-        tmp = H_0.eigh()
+        tmp = H_edge.eigh()
         en_tb = tmp[tmp > 0].min()
         eshift = en_dft - en_tb
     # Apply shift correctly, including overlap matrix
@@ -1234,18 +1424,21 @@ def select_retained_orbitals(H, adatom_idx, basis="pz", dz2_centres=None, dz2_at
     pz   : all pz
     pz+dz: all pz + d orbitals with m=-1,0,1
     pz+dpi: all pz + dxz + dyz
-    pz+dpi+dz2[R]: pz + dxz + dyz, dz2 within R of the anchors (dz2_centres; None ->
+    pz+dpi+dz2[R]  : pz + dxz + dyz, dz2 within R of the anchors (dz2_centres; None ->
            find_dz2_centres(H), which contains the heavy atom bonded to the adatom)
+    pz+dpi+sigma[R]: pz + dxz + dyz, s + px + py + dz2 within R of the anchors
+           (R may be ('opt', tol): radius from the puckering)
     all  : all orbitals except those of the adatom
     """
     name, radius = parse_basis(basis)
     basis = "all" if name == "full" else name
-    if name != "pz+dpi+dz2":
+    lset = LOCAL_SETS.get(name, frozenset())
+    if name not in LOCAL_SETS:
         local = set()
     elif dz2_atoms is not None:
         local = set(int(a) for a in dz2_atoms)
     else:
-        local = local_dz2_atoms(H, radius, dz2_centres)
+        local = local_dz2_atoms(H, radius, dz2_centres, lset)
     g = H.geometry
     retained_orbs = []
     excluded = {int(a) for a in np.atleast_1d(adatom_idx)}
@@ -1273,8 +1466,8 @@ def select_retained_orbitals(H, adatom_idx, basis="pz", dz2_centres=None, dz2_at
                 keep = pz or dpi or dz2
             elif basis == "pz+dpi":
                 keep = pz or dpi
-            else:                                   # pz+dpi+dz2
-                keep = pz or dpi or (dz2 and ia in local)
+            else:                                   # local bases
+                keep = pz or dpi or (ia in local and _in_set(orb, lset))
 
             if keep:
                 retained_orbs.append(int(io))
@@ -2752,15 +2945,28 @@ def onsite_vertex(D, atoms):
 #     device = builder.build(method)
 #     result = calculate_exchange(**device.exchange_kwargs(method), energies=En, ...)
 # The builder defines where the data come from; the method defines the kernel.
-#   method              builder             propagator               vertices
-#   rkky                PristineTiled       pristine G0              own Delta of each single-defect file
-#   rkky_sup            SuperpositionDyson  H0 + V_i + V_j (Dyson)   total Delta in each region (or own)
-#   liechtenstein_sup   SuperpositionDyson  H0 + U_i,s + U_j,s       total Delta in each region (or own)
+#   method              builder             propagator               vertices (default 'region')
+#   rkky                SuperpositionDyson  pristine G0              carbon blocks of Delta^sup per region
+#   rkky_sup            SuperpositionDyson  H0 + V_i + V_j (Dyson)   + linear adatom term (downfold)
+#   liechtenstein_sup   SuperpositionDyson  H0 + U_i,s + U_j,s       + Sigma_A^up - Sigma_A^dn (downfold)
 #   liechtenstein       DFTDevice           two-defect DFT (FM/AFM)  Delta of that device in each region
 #   frozen / frozen_sup as liechtenstein / liechtenstein_sup, rotation of one region (oj_exchange)
-# PristineTiled: host H_0 tiled along the transport axis, vertices from extract_single_Delta;
-#   downfold=True folds each adatom (group) into its carbons, after shifting the adatom
-#   blocks into the host energy frame (H -> H + delta S, delta from carbons far from the defect).
+# The three single-defect methods are the successive approximations of ONE assembled pair
+# model, H^s = H0 + sum_x [V_x + s Delta_x / 2] (8 Dec 2026, docs/derivations.pdf):
+#   liechtenstein_sup  exact in Delta, small rotation angles (force theorem, frozen fields);
+#   rkky_sup           its weak-field limit: second order in Delta around the spin-averaged
+#                      superposition G_V (chemical scattering V_x resummed);
+#   rkky               rkky_sup without the chemical scattering (V_x -> 0, G_V -> G0).
+# Downfolded adatoms (Loewdin partitioning, exact): G of the carbons carries Sigma_A; the
+# vertex carries the adatom's splitting as seen from the carbons. Expanding the explicit-
+# adatom kernel to the order of each method gives
+#   liechtenstein_sup  Delta_CC + Sigma_A^up(z) - Sigma_A^dn(z)          (all orders, exact)
+#   rkky_sup           Delta_CC + dCA g R + P g dAC + P g dAA g R        (first order, exact
+#                      at second order; P, g, R of the spin-averaged blocks)
+#   rkky               Delta_CC only: G0 does not couple the adatom to the carbons, so the
+#                      adatom enters only through the splitting it induced on them.
+# PristineTiled (pristine G0, own vertices, optional 'dressed' adatom vertex) is kept for
+#   direct use and tests; run_exchange no longer uses it.
 # Superposition: H_s = H_0 + sum_d [V_d + s s_d Delta_d / 2], V_d = (H_up + H_dn)/2 - H_0 of
 #   defect d after aligning its single-defect file to the host on the end cells of its
 #   supercell; s = +1 (up) / -1 (down); s_d = -1 reverses defect d (AFM reference).
@@ -2876,6 +3082,50 @@ def host_sublattices(geometry, atoms, bond: float = 1.7) -> List[int]:
             raise ValueError(f"atom {a} is not connected to atom {atoms[0]}")
         out.append(int(c))
     return out
+
+def lieb_reference(specs, geometry=None, bond: float = 1.7) -> dict:
+    """reference='auto' of a two-defect file (liechtenstein, frozen, periodic): the magnetic
+    ground state from Lieb's theorem for the bipartite host (E. H. Lieb, Phys. Rev. Lett.
+    62, 1201 (1989); citation from memory, not checked). An sp3 adatom removes one pz
+    orbital from the sublattice of its host carbon; a group of adatoms that removes n_A
+    orbitals from A and n_B from B leaves |n_A - n_B| zero modes on the other sublattice and
+    the spin S = |n_A - n_B| / 2. The ground state of two defects has the total spin
+    |n_i + n_j| / 2 with n = n_A - n_B: imbalances of the SAME sign couple FM, of OPPOSITE
+    sign AFM (single adatoms: same sublattice -> FM, opposite -> AFM, the rule of the
+    superposition builders).
+
+    specs    : the two Adatom specs of the file (detect_adatoms(..., expect=2)).
+    geometry : geometry of the file (read from the specs if None).
+    Returns dict(reference='FM'|'AFM', rule=str, imbalance=(n_i, n_j),
+                 sublattices=([..], [..]) of the bonded host atoms).
+    Raises for heteroatoms (no sublattice vacancy: give 'FM' or 'AFM'), for a defect with
+    no imbalance (n_A = n_B: no Lieb moment) and for a non-bipartite host."""
+    specs = tuple(specs)
+    if len(specs) != 2:
+        raise ValueError("reference='auto' needs exactly two defects")
+    for sp in specs:
+        if sp.kind != "adatom":
+            raise ValueError(f"{sp.label}: reference='auto' uses Lieb's sublattice rule for sp3 "
+                             "defects (adatoms); for heteroatoms give reference='FM' or 'AFM'")
+    g = read_geometry(specs[0].file) if geometry is None else geometry
+    hosts = [[bonded_host_atom(g, ia, sp.bond_cutoff, sp.label) for ia in sp.indices]
+             for sp in specs]
+    flat = host_sublattices(g, [a for h in hosts for a in h], bond)
+    subs = (flat[:len(hosts[0])], flat[len(hosts[0]):])
+    n = tuple(int(sum(1 if c == 0 else -1 for c in sl)) for sl in subs)
+    for sp, nk in zip(specs, n):
+        if nk == 0:
+            raise ValueError(f"{sp.label}: its adatoms sit equally on both sublattices "
+                             "(n_A = n_B): Lieb's rule gives no moment; give 'FM' or 'AFM'")
+    same = (n[0] > 0) == (n[1] > 0)
+    ref = "FM" if same else "AFM"
+    if all(len(h) == 1 for h in hosts):
+        rule = ("auto: anchors on the " + ("same" if same else "opposite")
+                + f" sublattice (Lieb) -> {ref}")
+    else:
+        rule = (f"auto: sublattice imbalance n_A - n_B = {n[0]:+d} (i), {n[1]:+d} (j) "
+                f"(Lieb) -> {ref}")
+    return dict(reference=ref, rule=rule, imbalance=n, sublattices=subs)
 
 def _semi(axis: int) -> Tuple[str, str]:
     letter = "ABC"[axis]
@@ -3285,6 +3535,20 @@ def build_on_root(builder, method: str, comm=None) -> Device:
 # ===========================================================================
 # Pristine tiled host (RKKY)
 # ===========================================================================
+def _report_local_basis(basis, radii, labels=("i", "j"), n_atoms=None) -> None:
+    """One line on the local set of a local basis: radius per defect and atom count."""
+    name, R = parse_basis(basis)
+    if name not in LOCAL_SETS or not radii:
+        return
+    names = {(0, 0): "s", (1, -1): "py", (1, 1): "px", (2, 0): "dz2"}
+    order = [(0, 0), (1, 1), (1, -1), (2, 0)]
+    lset = ", ".join(names[lm] for lm in order if lm in LOCAL_SETS[name])
+    rr = ", ".join(f"{l}: {r:.2f}" for l, r in zip(labels, radii))
+    extra = f", {n_atoms} heavy atoms" if n_atoms is not None else ""
+    print(f"Local set:          {{{lset}}} within R of each anchor, R = {format_radius(R)} "
+          f"-> {rr} Ang{extra}")
+
+
 class PristineTiled(_BuilderPlotMixin):
     """Pristine host tiled along the transport axis; vertices from single defects.
 
@@ -3292,9 +3556,10 @@ class PristineTiled(_BuilderPlotMixin):
                 unpolarized, or polarized with negligible splitting.
     defects   : (spec_i, spec_j), Adatom/Heteroatom from defects.py.
     n_dist    : cells between the two anchors.
-    basis     : basis used to prune H0 ('pz', 'pz1', 'pz+dz', 'pz+dpi', 'pz+dpi+dz2[R]').
-                For the local dz2 basis H0 must carry dz2 everywhere (prune_ham does it);
-                the host keeps dz2 within R of the device anchors, the electrodes none.
+    basis     : basis used to prune H0 ('pz', 'pz1', 'pz+dz', 'pz+dpi', 'pz+dpi+dz2[R]',
+                'pz+dpi+sigma[R]', R in Ang or 'opt'). For a local basis H0 must carry the
+                local set everywhere (prune_ham does it); the host keeps it within R of the
+                device anchors (R of each single-defect file for 'opt'), the electrodes none.
     N_imp     : None -> automatic layout from the defect supercell sizes.
                 int  -> legacy layout N = 2*(N_imp+N_buffer)+1+n_dist,
                         anchor i in cell N_imp+N_buffer (current scripts).
@@ -3313,11 +3578,14 @@ class PristineTiled(_BuilderPlotMixin):
     mulliken_column : spin column of read_charge('mulliken') in siesta.out.
                 The Mulliken moment captured by every region is always reported
                 (siesta.out next to the fdf, else the density matrix).
-    downfold  : True -> fold each adatom (any species) into the carbons it couples to
-                (calculate_exchange(..., downfold=True)). Both defects must be
-                adatoms. The single-defect Hamiltonian is first shifted into the
-                host energy frame, H -> H + delta*S, with delta fitted on the
-                carbons far from the defect (align_radius; None -> farthest half).
+    downfold  : LEGACY (PristineTiled itself): True -> vertex Delta + Sigma_A^up - Sigma_A^dn
+                on the carbons coupled to each adatom, with the bare G0. This 'dressed
+                vertex' is not a term of any expansion of the pair model (G0 has no
+                carbon-adatom coupling, so the second-order term has no adatom part) and
+                run_exchange('rkky') no longer uses it (8 Dec 2026). The single-defect
+                Hamiltonian is first shifted into the host energy frame, H -> H + delta*S,
+                with delta fitted on the carbons far from the defect (align_radius).
+                Superposition builders: see SuperpositionDyson.
     ends_tol  : spin splitting and |dH| (eV) allowed in the end cells of each
                 single-defect supercell and in the electrode regions of the device
                 (after the energy alignment); above it a warning is given.
@@ -3347,10 +3615,12 @@ class PristineTiled(_BuilderPlotMixin):
         self.specs = tuple(defects)
         self.n_dist = int(n_dist)
         self.basis, self.axis = basis, int(axis)
-        self.local_dz2 = is_local_basis(basis)
-        if self.local_dz2 and not has_dz2(self.H0):
-            raise ValueError(f"basis '{basis}' needs the pristine cell with dz2 on every atom: "
-                             "prune it with prune_ham(..., basis='%s') (returns pz+dz)" % basis)
+        self.local_dz2 = is_local_basis(basis)          # any local basis (dz2 or sigma)
+        self.lset = local_set(basis)
+        self.local_radii = []
+        if self.local_dz2 and not has_local(self.H0, self.lset):
+            raise ValueError(f"basis '{basis}' needs the pristine cell with its local set on every "
+                             "atom: prune it with prune_ham(..., basis='%s')" % basis)
         self.N_imp, self.N_buffer = N_imp, int(N_buffer)
         self.n_tile = electrode_tiling(self.H0, axis) if n_tile is None else int(n_tile)
         self.tol, self.site_tol = tol, site_tol
@@ -3364,6 +3634,11 @@ class PristineTiled(_BuilderPlotMixin):
         self.mulliken_column = int(mulliken_column)
         self.nm_tol, self.verbose = nm_tol, verbose
         self.downfold, self.align_radius = bool(downfold), align_radius
+        if self.downfold and type(self) is PristineTiled:
+            warnings.warn("PristineTiled(downfold=True) is the legacy 'dressed vertex' rkky "
+                          "(Sigma_A^up - Sigma_A^dn with the bare G0), not a term of the pair "
+                          "expansion; run_exchange('rkky') uses the strict bare RKKY (no adatom "
+                          "vertex) on the superposition system.", stacklevel=2)
         self.ends_tol, self.overlap_tol = ends_tol, overlap_tol
 
     # -- layout ------------------------------------------------------------
@@ -3415,37 +3690,40 @@ class PristineTiled(_BuilderPlotMixin):
                                     tol=self.site_tol)
                    for spec, c in zip(self.specs, (lay["c_i"], lay["c_j"]))]
         if self.local_dz2:
-            H = trim_dz2(H, self._dz2_device_atoms(H, anchors, lay))
+            H = trim_local(H, self._dz2_device_atoms(H, anchors, lay), self.lset)
         return H, anchors
 
     def _dz2_device_atoms(self, H, anchors, lay):
-        """Local dz2 basis: device atoms that carry dz2. They are the atoms within R (xy)
-        of the anchor IN EACH SINGLE-DEFECT FILE, mapped onto the device; the defect files
-        then take dz2 on the atoms that land on these (dz2_atoms_from_host), so host and
-        defects agree atom by atom."""
+        """Local basis: device atoms that carry the local set. They are the atoms within R
+        (xy) of the anchor IN EACH SINGLE-DEFECT FILE ('opt': R from the puckering of that
+        file), mapped onto the device; the defect files then take the local set on the atoms
+        that land on these (dz2_atoms_from_host), so host and defects agree atom by atom."""
         import sisl
 
         _, R = parse_basis(self.basis)
         keep = set()
+        self.local_radii = []
         for spec, a in zip(self.specs, anchors):
             r = spec.resolve()
             g = sisl.get_sile(str(spec.file)).read_geometry()
-            loc = local_dz2_atoms(g, R, [r.anchor])
+            loc, radii = local_atoms_radii(g, R, [r.anchor], lset=self.lset)
+            self.local_radii.append(radii[0])
             m = map_atoms_xy(g, r.anchor, H.geometry, a, loc, self.tol)
             missing = sorted(set(loc) - set(m))
             if missing:
-                raise ValueError(f"{spec.label}: atoms within the dz2 radius {R} Ang could not be "
-                                 f"mapped onto the device (file atoms {missing[:5]})")
+                raise ValueError(f"{spec.label}: atoms within the local radius {radii[0]:.2f} Ang "
+                                 f"could not be mapped onto the device (file atoms {missing[:5]})")
             keep |= set(m.values())
         elec = np.concatenate(self._electrode_atoms(lay))
         if keep & set(elec.tolist()):
-            raise ValueError("the dz2 region reaches the electrode cells; increase N_buffer")
+            raise ValueError("the local-basis region reaches the electrode cells; increase N_buffer")
+        self.local_count = len(keep)
         return keep
 
     def _electrodes(self):
         elec = self.H0.tile(self.n_tile, self.axis)
         if self.local_dz2:              # no anchor in the electrodes: pz + dxz + dyz
-            elec = trim_dz2(elec)
+            elec = trim_local(elec, (), self.lset)
         return elec, elec.copy()
 
     # -- downfolding ---------------------------------------------------------
@@ -3460,8 +3738,8 @@ class PristineTiled(_BuilderPlotMixin):
         r = spec.resolve()
         H_full = read_hamiltonian(spec.file)
         # Pruned single-defect Hamiltonian without the adatom: mapping and alignment
-        dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H, host_anchor, self.tol)
-               if self.local_dz2 else None)
+        dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H, host_anchor, self.tol,
+                                   lset=self.lset) if self.local_dz2 else None)
         H_def, orig = prepare_spin_basis(H_full, basis=self.basis,
                                             remove_atoms=tuple(spec.adatoms()), dz2_atoms=dz2)
         g, gh = H_def.geometry, H.geometry
@@ -3595,6 +3873,8 @@ class PristineTiled(_BuilderPlotMixin):
         print(f"Cells:              N={lay['N']}, anchor cells c_i={lay['c_i']}, c_j={lay['c_j']}")
         print(f"Device:             {H.na} atoms, {H.no} orbitals")
         print(f"Interface orbitals: L={len(left_orbs)}, R={len(right_orbs)}")
+        if self.local_dz2:
+            _report_local_basis(self.basis, self.local_radii, n_atoms=getattr(self, "local_count", None))
 
         _section("Defect placement")
         for k, (spec, a) in enumerate(zip(self.specs, device_anchors)):
@@ -3769,18 +4049,22 @@ class Superposition(PristineTiled):
     region, radius, atom_mask, assign, weight, w_min : vertex region (see
                    PristineTiled; 'disjoint' by default). Regions must lie inside the
                    embedding and may not overlap.
-    vertices     : vertices of 'rkky_sup' and 'liechtenstein_sup':
-                   'region' (default) TOTAL splitting Delta_i + Delta_j of the
-                            superposed device inside each (disjoint) region.
-                            The regions partition the total exchange field and
-                            the force theorem rotates each region's field
-                            rigidly, as for a two-defect DFT device; the
-                            partner's tail inside a region rotates with that
-                            region. liechtenstein_sup -> rkky_sup in the
-                            weak-coupling limit (delta_scale -> 0).
-                   'own'    (testing) OWN splitting of each single-defect file:
-                            the partner's tail inside a region is left fixed
-                            (cloud model, first order in each Delta).
+    vertices     : vertices of 'rkky', 'rkky_sup', 'liechtenstein_sup', 'frozen_sup'
+                   (oj_exchange.VERTEX_MODELS prints the same text in every run):
+                   'region' (default) TOTAL splitting s_i Delta_i + s_j Delta_j of the
+                            superposed device inside each (disjoint) region: everything
+                            inside a region rotates rigidly, the partner's tail too
+                            ('regional rotation'). This is the LKAG definition (the
+                            local moment is the total field at a site) and the one of
+                            the two-defect DFT device; for the second-order methods it
+                            is the weak-coupling limit of liechtenstein_sup (same
+                            vertices, delta_scale -> 0) and depends on the reference
+                            through the sign of the partner's tail.
+                   'own'    OWN splitting s_k Delta_k of each single-defect file on its
+                            region: each defect rotates its own field ('independent
+                            insertions', the textbook RKKY vertex); the partner's tail
+                            stays collinear (LKAG: inside G_up, G_dn) or is dropped
+                            (second order: it is not part of any vertex).
     reference    : magnetic reference of the superposed device: 'FM' (default,
                    both moments as in their single-defect files) or 'AFM' (defect j
                    reversed: H_up <-> H_dn of its file, so Delta_j -> -Delta_j; the
@@ -3806,6 +4090,7 @@ class Superposition(PristineTiled):
     kind = "superposition"
     methods = ("rkky_sup", "liechtenstein_sup")
 
+    print("Old version: use Dyson methods now")
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
                  embed_radius: Optional[float] = None, align="ends",
                  align_radius: Optional[float] = None, delta_scale: float = 1.0,
@@ -3861,8 +4146,8 @@ class Superposition(PristineTiled):
         if not H_full.spin.is_polarized:
             warnings.warn(f"{spec.label}: unpolarized defect Hamiltonian, Delta = 0")
         keep = spec.adatoms()
-        dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, Hhost_geom, host_anchor, self.tol)
-               if self.local_dz2 else None)
+        dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, Hhost_geom, host_anchor, self.tol,
+                                   lset=self.lset) if self.local_dz2 else None)
         H_def, orig = prepare_spin_basis(H_full, basis=self.basis, keep_orbitals=keep,
                                             dz2_atoms=dz2)
         g = H_def.geometry
@@ -4318,8 +4603,8 @@ def map_single_defect_vertex(spec, H_device, device_anchor: int, basis: str = "p
     H_full = read_hamiltonian(spec.file)
     if not H_full.spin.is_polarized:
         raise ValueError(f"{spec.label}: single-defect file must be spin polarized")
-    dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H_device, device_anchor, tol)
-           if is_local_basis(basis) else None)
+    dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H_device, device_anchor, tol,
+                               lset=local_set(basis)) if is_local_basis(basis) else None)
     H_def, orig = prepare_spin_basis(H_full, basis=basis, keep_orbitals=spec.adatoms(),
                                         dz2_atoms=dz2)
     g = H_def.geometry
@@ -4488,9 +4773,12 @@ class DFTDevice(_BuilderPlotMixin):
         self.mulliken_column = int(mulliken_column)
         self.file = Path(file)
         self.H0 = nonmagnetic(H0, nm_tol, "Pristine host H0")
+        self.lset = local_set(basis)
+        self.local_radii = []
         if is_local_basis(basis):
-            # local dz2 basis: dz2 only near the anchors, never at the electrode interfaces
-            self.H0 = trim_dz2(self.H0)
+            # local basis: the local set only near the anchors, never at the electrode
+            # interfaces (the pristine electrodes carry pz + dxz + dyz)
+            self.H0 = trim_local(self.H0, (), self.lset)
         self.basis, self.axis = basis, int(axis)
         self.n_tile = electrode_tiling(self.H0, axis) if n_tile is None else int(n_tile)
         if defects is None:
@@ -4520,8 +4808,16 @@ class DFTDevice(_BuilderPlotMixin):
         H_full = read_hamiltonian(self.file)
         if not H_full.spin.is_polarized:
             raise ValueError(f"{self.file} is not spin polarized")
+        local = None
+        if is_local_basis(self.basis):
+            # local set within R of both anchors ('opt': R of each anchor from the puckering
+            # of the device file itself)
+            local, self.local_radii = local_atoms_radii(
+                H_full, parse_basis(self.basis)[1], [s.resolve().anchor for s in self.specs],
+                lset=self.lset)
+            self.local_count = len(local)
         H_dev, orig = prepare_spin_basis(H_full, basis=self.basis, keep_orbitals=keep,
-                                         dz2_centres=[s.resolve().anchor for s in self.specs])
+                                         dz2_atoms=local)
         # align_defect_to_electrodes calls Hk(spin=...) on the electrode, which
         # recent sisl rejects for unpolarized matrices: give it a polarized copy.
         elec = HamL if HamL.spin.is_polarized else HamL.transform(spin="polarized")
@@ -4662,6 +4958,8 @@ class DFTDevice(_BuilderPlotMixin):
             print(f"{'':20s}fixed spin moment: Fermi_up {ef[0]:+.6f}, Fermi_dn {ef[1]:+.6f} eV; "
                   f"uniform splitting {1000 * (ef[1] - ef[0]):+.3f} meV removed (fsm_correction)")
         print(f"Interface orbitals: L={len(dev.left_orbs)}, R={len(dev.right_orbs)}")
+        if is_local_basis(self.basis):
+            _report_local_basis(self.basis, self.local_radii, n_atoms=getattr(self, "local_count", None))
 
         _section("Device energy alignment")
         print("Alignment:          H -> H + delta*S, one common shift fitted on the device cells "
@@ -4745,19 +5043,22 @@ def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
 # calculate_exchange_dyson multiplies it by s_i s_j (J = (E_FM - E_AFM)/2 from both).
 # Vertices: 'region' (default) = total Delta_i + Delta_j of the superposed state inside each
 # disjoint region (the force theorem rotates each region's field rigidly, partner tail
-# included, as for a two-defect DFT device); 'own' = own Delta of each file (testing).
+# included, as for a two-defect DFT device); 'own' = own Delta of each file (independent
+# insertions, the textbook RKKY vertex). Default 'region' for every method (rkky, rkky_sup,
+# liechtenstein_sup, frozen_sup), so that the three methods share vertices and regions.
 # Downfolding is exact (Loewdin partitioning): rkky_sup / liechtenstein_sup equal the explicit
-# Superposition builder to machine precision. Vertex correction of a folded adatom:
-# Sigma_up - Sigma_dn (liechtenstein_sup; rkky_sup: 'linear' first-order term or 'full').
+# Superposition builder to machine precision. Vertex term of a folded adatom:
+# liechtenstein_sup Sigma_up - Sigma_dn (exact), rkky_sup its first-order part 'linear'
+# (exact at second order; 'full' warns), rkky none (G0 does not couple the adatom).
 # Solvers: 'sparse' (default) one sparse LU per spin and energy with right-hand sides on the
 # vertex orbitals only (G_ji = G_ij^T when A is complex symmetric, checked per energy;
 # otherwise the second column set is solved with the same LU); 'dyson': dense Dyson solve
 # on R, G_RR = (1 - G0_RR U)^(-1) G0_RR (reference implementation, O(|R|^3)).
-DYSON_METHODS = ("rkky_sup", "liechtenstein_sup")
+DYSON_METHODS = ("rkky", "rkky_sup", "liechtenstein_sup")
 
 _ALIASES = {"lkag_sup": "liechtenstein_sup"}
 
-_CHECK_METHODS = ("rkky",)          # pristine G0: PristineTiled's method, kept for tests
+_CHECK_METHODS = ()                 # (rkky is a regular method of the Dyson system since 8 Dec 2026)
 
 def _adatom_symbol(resolved) -> str:
     """Element symbol of the (first) defect atom of a ResolvedDefect (adatom species)."""
@@ -4772,7 +5073,7 @@ def _method(name: str, internal_checks: bool = False) -> str:
     m = _ALIASES.get(m, m)
     allowed = DYSON_METHODS + (_CHECK_METHODS if internal_checks else ())
     if m not in allowed:
-        hint = " ('rkky' is computed with PristineTiled)" if m == "rkky" else ""
+        hint = ""
         raise ValueError(f"Unknown Dyson method '{name}'. Use one of {DYSON_METHODS}{hint}")
     return m
 
@@ -4781,7 +5082,18 @@ def _method(name: str, internal_checks: bool = False) -> str:
 # ===========================================================================
 @dataclass(eq=False)
 class FoldedAdatom:
-    """Blocks of one adatom (aligned, delta-scaled) and its coupled carbons."""
+    """Blocks of one adatom (aligned, delta-scaled) and its coupled carbons.
+
+    Explicit split (8 Dec 2026): the adatom is split into chemistry (spin-averaged blocks) and
+    magnetism (up - dn blocks) BEFORE it is folded, like every other atom (V_x is a Hamiltonian
+    average). With P = H_CA - z S_CA, R = H_AC - z S_AC, g = (z S_AA - H_AA)^-1:
+      sigma(z, 'avg')  Sigma_A[H_avg]: the adatom in the spin-averaged reference G_V (rkky_sup)
+      sigma(z, s)      Sigma_A^s: the adatom in the spin-s reference G^s (liechtenstein_sup)
+      vertex_full      Sigma^up - Sigma^dn: exact LKAG vertex (all orders in Delta)
+      vertex_linear    its first-order part: exact at second order (rkky_sup)
+    Note Sigma_A[H_avg] != (Sigma^up + Sigma^dn)/2 (folding is nonlinear); the latter would be
+    the 'folded split', which makes the truncated methods depend on which orbitals are folded.
+    rkky (bare G0) uses none of these: G0 does not couple the adatom to the carbons."""
     owner: int                      # defect index (0 = i, 1 = j)
     c_loc: np.ndarray               # coupled carbon orbitals, local indices in R
     H_CH: List[np.ndarray]          # per spin
@@ -4882,11 +5194,19 @@ class SuperpositionDyson(Superposition):
     Same inputs as Superposition (layout, alignment, embed_radius, vertex region,
     delta_scale), plus
 
-    downfold : True  -> adatoms folded into their carbons (exact),
-               False -> adatoms removed (as plain rkky).
-    vertices : default vertex choice of 'rkky_sup' and 'liechtenstein_sup':
-               'region' (default, total Delta in each region) or 'own'
-               (testing); can be overridden in calculate_exchange_dyson.
+    downfold : None (default) -> True if a defect is an adatom.
+               True  -> adatoms folded into their carbons (exact Loewdin partitioning):
+                        G_V carries Sigma_A[spin-averaged blocks], G^s carries Sigma_A^s,
+                        the vertices the adatom splitting seen from the carbons
+                        (rkky_sup: first order, liechtenstein_sup: all orders).
+                        'rkky' (bare G0) has no adatom term; there downfold only keeps
+                        the coupled carbons in the adatom's own region, as for the
+                        other methods, so all methods share the same vertex regions.
+               False -> adatoms removed from the reference (their effect on the
+                        carbons stays in V_x and Delta_x).
+    vertices : default vertex choice of every method of the system: 'region'
+               (default, total Delta in each region) or 'own' (own single-defect
+               Delta); can be overridden in calculate_exchange_dyson.
     reference: 'FM' (default), 'AFM' (defect j reversed, see the module
                docstring) or 'auto' (adatoms: FM for anchors on the same sublattice,
                AFM for opposite sublattices, Lieb's rule for the ground state); the
@@ -4906,8 +5226,11 @@ class SuperpositionDyson(Superposition):
     methods = DYSON_METHODS
 
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
-                 downfold: bool = False, **kwargs):
+                 downfold: Optional[bool] = None, **kwargs):
         super().__init__(H0, defects, n_dist, basis=basis, **kwargs)
+        # None: fold adatoms (explicit split, exact), nothing to fold for heteroatoms
+        if downfold is None:
+            downfold = any(getattr(sp, "kind", "") == "adatom" for sp in self.specs)
         self.downfold = bool(downfold)
         self.adatom_in_vertex = self.downfold      # removed (not in any vertex) otherwise
 
@@ -5092,16 +5415,17 @@ class SuperpositionDyson(Superposition):
             self._report_host(lay, Hhost, anchors, dist, adist, left, right)
             self._report_superposition(
                 data, shifts, rmss, [d["max_delta"] for d in data], overlap,
-                "folded into their carbons (Dyson)" if self.downfold else "removed (as in rkky)",
+                "folded into their carbons (Dyson; rkky: not used)" if self.downfold
+                else "removed from the reference",
                 tails=tails)
             _section("Defect region R")
             print(f"Orbitals in R:      {len(R)} of {n} device orbitals")
             print(f"R in electrode cells: {np.intersect1d(R, np.union1d(left, right)).size} orbitals")
             print(f"Overlap correction: {'yes' if dS_R is not None else 'no (orthogonal basis)'}")
             _report_vertices(self._region_text() + f"; static part; vertices='{self.vertices}' "
-                             "(default for both methods)",
+                             "(default of every method of this system)",
                              {"region": (tot_v, list(system.orbs)),
-                              "own (testing)": (own_v, list(system.orbs))})
+                              "own": (own_v, list(system.orbs))})
             print("Mulliken moment per region:\n" + format_moment_report(moment_report))
             if adatoms:
                 _section("Folded adatoms")
@@ -5141,7 +5465,9 @@ class _SparseDevice:
             self.ad_index.append((rows.ravel(), cols.ravel()))
 
     def U(self, z, spin):
-        """Device-sized sparse U(z): spin 'nm' or 0/1, folded adatoms included."""
+        """Device-sized sparse U(z): spin 'nm' (G_V of rkky_sup: V_i + V_j - z dS + Sigma_A[H_avg])
+        or 0/1 (G^s of liechtenstein_sup: + s Delta/2 and Sigma_A^s), folded adatoms included.
+        rkky uses no U at all (pristine A0)."""
         if spin == "nm":
             M = self.avg.copy()
         else:
@@ -5300,7 +5626,7 @@ def dos_curves(obj, method: str, builder_name: str, energies, eta: float = 0.01,
                orbitals="region", comm=None, solver: str = "sparse") -> Optional[dict]:
     """DOS of the reference of `method` and its comparison curve (rank 0; others None).
 
-    rkky                         pristine device
+    rkky                         pristine host on the defect region R (Dyson system)
     rkky_sup, liechtenstein_sup  defect region R, compared with the pristine host on R
     liechtenstein                FM device, spin up and down
     orbitals: device builders, None (total DOS), 'region' (defect regions) or indices.
@@ -5312,7 +5638,7 @@ def dos_curves(obj, method: str, builder_name: str, energies, eta: float = 0.01,
     if builder_name != "SuperpositionDyson":
         kw["orbitals"] = orbitals
     wanted = [(method, method)]
-    if builder_name == "SuperpositionDyson":
+    if builder_name == "SuperpositionDyson" and method != "rkky":
         wanted.append(("pristine host (same region)", "rkky"))
     curves = {label: compute_dos(obj, m, E, **kw) for label, m in wanted}
     if comm is not None and comm.Get_rank() != 0:

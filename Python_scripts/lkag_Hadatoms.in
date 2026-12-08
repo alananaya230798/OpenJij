@@ -10,10 +10,10 @@ pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
 cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
 
 method            lkag                     # two-defect DFT device (adatoms explicit)
-pairs             H0-H0 H0-H1 H0-H2 H0-H3           # defect_i-defect_j, scanned
+pairs             H1-H0 H1-H1 H1-H2 H1-H3           # defect_i-defect_j, scanned
 n_dist            2 3 4 5 6                         # label of the two-defect DFT files
 reference         both                              # FM and AFM files: two independent runs
-basis             pz+dpi+dz2[5]
+basis             pz+dpi+sigma[5]
 region            disjoint
 region_wmin       1e-3                              # eV, weight ||H_up - H_dn||_aa
 longitudinal      true                              # true: also the same-spin kernel P

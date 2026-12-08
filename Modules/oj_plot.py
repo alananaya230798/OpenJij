@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Optional
 import oj_device as ojd
 from oj_exchange import ExchangeRun, load_results
+import re
 
-__all__ = ['atomic_contributions_table', 'draw_anchors', 'draw_electrodes', 'draw_regions', 'optional_import', 'plot_all', 'plot_atomic_contributions', 'plot_dos', 'plot_exchange_kernel', 'plot_orbital_contributions', 'plot_setup', 'plot_frozen_energy', 'plot_J_vs_distance', 'plot_vertices', 'region_atoms']
+
+__all__ = ['atomic_contributions_table', 'draw_anchors', 'draw_electrodes', 'draw_regions', 'optional_import', 'plot_all', 'plot_atomic_contributions', 'plot_dos', 'plot_exchange_kernel', 'plot_orbital_contributions_detailed','plot_orbital_contributions', 'plot_setup', 'plot_frozen_energy', 'plot_J_vs_distance', 'plot_vertices', 'region_atoms']
 
 
 # ============================================================================
@@ -50,7 +52,7 @@ def _view(src, method=None):
         info = getattr(obj, "info", {})
         if obj.__class__.__name__ == "DysonSystem":
             meth = canonical_method(method) if method else "liechtenstein_sup"
-            total = meth == "liechtenstein_sup" and info.get("vertices", "own") == "region"
+            total = info.get("vertices", "region") == "region"     # every Dyson method
             Ds = list(obj.vertex_total if total else obj.vertex_own)
             orbs = list(obj.orbs)
             builder = "SuperpositionDyson"
@@ -209,6 +211,95 @@ def plot_orbital_contributions(run_or_dir, ax=None):
     plt.setp(ax.get_xticklabels(), rotation=30)
     plt.tight_layout()
     return dict(zip(labels, values))
+
+
+def plot_orbital_contributions_detailed(folder, style="bar", n=10,group_shells=True):
+    "plot orbital contribtutions either as a bar or matrix"
+    res, viz, cfg = oje.load_results(folder)
+
+    Jorb = np.asarray(res["J_orb_meV"])
+    names_i = np.asarray(viz["orbital_names_i"]).astype(str)
+    names_j = np.asarray(viz["orbital_names_j"]).astype(str)
+
+    Zi = np.asarray(viz["Z"])[np.asarray(viz["atoms_i"], dtype=int)]
+    Zj = np.asarray(viz["Z"])[np.asarray(viz["atoms_j"], dtype=int)]
+
+    def orbital_label(name, Z):
+        # Remove principal quantum number, e.g. 3dxz -> dxz
+        label = re.sub(r"^\d+", "", name) if group_shells else name
+
+        species = "H" if Z == 1 else "C" if Z == 6 else f"Z{Z}"
+        return f"{species}-{label}"
+
+    labels_i = np.array([orbital_label(n, z) for n, z in zip(names_i, Zi)])
+    labels_j = np.array([orbital_label(n, z) for n, z in zip(names_j, Zj)])
+
+    classes_i = list(dict.fromkeys(labels_i))
+    classes_j = list(dict.fromkeys(labels_j))
+
+    # Sum all orbital-pair contributions by orbital class
+    Jgroup = np.zeros((len(classes_i), len(classes_j)))
+
+    for i, a in enumerate(classes_i):
+        for j, b in enumerate(classes_j):
+            Jgroup[i, j] = Jorb[np.ix_(labels_i == a, labels_j == b)].sum()
+
+    if style == "bar":
+        pairs = [
+            (f"{a} / {b}", Jgroup[i, j])
+            for i, a in enumerate(classes_i)
+            for j, b in enumerate(classes_j)
+        ]
+    
+        # Select the 5 largest contributions by absolute value
+        pairs = sorted(
+            pairs,
+            key=lambda item: abs(item[1]),
+            reverse=True
+        )[:n]
+    
+        labels, values = zip(*pairs)
+        x = np.arange(len(values))
+    
+        fig, ax = plt.subplots(figsize=(7, 4))
+    
+        ax.bar(
+            x, values,
+            color=["red" if v > 0 else "blue" for v in values],
+            alpha=0.75
+        )
+    
+        ax.set_xticks(x, labels, rotation=35, ha="right")
+        ax.axhline(0, color="black", lw=0.8)
+    
+        ax.set_ylabel(r"$J_{\alpha\beta}$ (meV)")
+        ax.set_title("Five largest orbital-pair contributions")
+    
+    elif style == "heatmap":
+        fig, ax = plt.subplots(figsize=(7, 5))
+
+        vmax = max(np.abs(Jgroup).max(), 1e-12)
+
+        im = ax.imshow(Jgroup, cmap="RdBu_r", vmin=-vmax,
+                       vmax=vmax, aspect="auto")
+
+        ax.set_xticks(range(len(classes_j)), classes_j, rotation=45, ha="right")
+        ax.set_yticks(range(len(classes_i)), classes_i)
+
+        ax.set_xlabel("Vertex j")
+        ax.set_ylabel("Vertex i")
+
+        fig.colorbar(im, ax=ax, label="Exchange contribution (meV)")
+    else:
+        raise ValueError("style must be 'bar' or 'heatmap'")
+
+    ax.set_title(f"Orbital-resolved LKAG: J = {float(res['J_meV']):.4f} meV")
+    fig.tight_layout()
+
+    print(f"Total J: {float(res['J_meV']):.6f} meV")
+    print(f"Sum of orbital classes: {Jgroup.sum():.6f} meV")
+
+    return fig, Jgroup, classes_i, classes_j
 
 def plot_exchange_kernel(run_or_dir):
     """Weighted kernel along the contour: total, orbital classes, and the contour."""
@@ -399,7 +490,7 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: float = 0.
 def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region"):
     """DOS of the reference of the method, with a comparison where it exists.
 
-    rkky                         pristine device
+    rkky                         pristine host on the defect region R
     rkky_sup, liechtenstein_sup  defect region R, compared with the pristine host on R
     liechtenstein                FM device, spin up and down
 

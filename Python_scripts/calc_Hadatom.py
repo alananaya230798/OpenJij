@@ -37,7 +37,7 @@ METHODS = {
 }
 
 # Method
-METHOD = "lkag"              # rkky, rkky_sup, lkag_sup, lkag, frozen, frozen_sup
+METHOD = "rkky"              # rkky, rkky_sup, lkag_sup, lkag, frozen, frozen_sup
 BASIS = "pz+dpi+dz2[5]"      # pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2 (dz2 within 5 Ang of the anchors; "pz+dpi+dz2[6]" sets R), full
 N_IMP = 5
 N_BUFFER = 1
@@ -51,25 +51,26 @@ REGION_ASSIGN = "nearest"           # None -> 'dominant' (rkky, rkky_sup, lkag_s
 REGION_WEIGHT = "delta"        # 'delta' (||H_up-H_dn|| per atom, eV) or 'mulliken' (|m_a|, muB)
 REGION_WMIN = 1e-3             # threshold: 1e-3 eV (1 meV, recommended) for 'delta';
                                # fast option: REGION_WEIGHT='mulliken' with 1e-3 muB
-DFT_RADIUS = 8.5               # only for REGION = 'radius' / 'square'
+DFT_RADIUS = 8.0               # only for REGION = 'radius' / 'square'
 SPARSITY_ATOL = 1e-6           # eliminate_zeros tolerance for every H/S read
-LONGITUDINAL = True           # lkag, lkag_sup: also the same-spin kernel P (run.result.P_meV)
+LONGITUDINAL = False           # lkag, lkag_sup: also the same-spin kernel P (run.result.P_meV)
 FROZEN_REGION = "j"            # frozen methods: region whose exchange field is rotated
 N_ANGLES = 8                   # frozen methods: angles in (0, pi) (harmonics 1..N_ANGLES)
 VERTEX = "full"                # 'full' (whole region block of H_up-H_dn) or 'onsite' (TB2J-style)
-SUP_VERTICES = "region"        # 'region' (default in rkkky_sup and lkag_sup) or 'own' (only option in rkky)
+SUP_VERTICES = "region"        # single-defect methods (rkky, rkky_sup, lkag_sup, frozen_sup):
+                               # 'region' (default: whole region rotates, LKAG/DFT definition) or
+                               # 'own' (own single-defect field, textbook RKKY); DFT methods: region
 
 # Magnetic reference
 # lkag / frozen (two-defect DFT files): 'FM', 'AFM' or 'both' (two independent runs)
 LKAG_REFERENCE = "both"
-# lkag_sup / rkky_sup / frozen_sup (superposition of the single-defect files): 'FM', 'AFM'
+# rkky / rkky_sup / lkag_sup / frozen_sup (superposition of the single-defect files): 'FM', 'AFM'
 # (defect j reversed), 'auto' (FM on the same sublattice, AFM on opposite ones) or 'both'.
 # NOTE: with 'both' the two runs are independent; combine them yourself:
 #   J' = (J_FM + J_AFM)/2 (bilinear, compare with the DFT energies),
-#   B_eff = (J_FM - J_AFM)/4 (non-Heisenberg part). 
-#   Check first that both references are
-
-SUP_REFERENCE = "both"         # for lkag_sup and rkky_sup  
+#   B_eff = (J_FM - J_AFM)/4 (non-Heisenberg part). Check first that both references are
+#   valid states (same sign; e.g. H0-H1 at 19.9 Ang: FM -7.76, AFM +13.00, DFT +14.12 meV).
+SUP_REFERENCE = "both"
 FSM_CORRECTION = True          # remove the fixed-spin-moment splitting of the two-defect files
 PERIODIC = False               # True: periodic DFT cell with its k grid (no electrodes)
 TIME_REVERSAL = True           # periodic mode: fold k and -k exactly
@@ -135,11 +136,11 @@ if METHOD in ("lkag", "frozen") and LKAG_REFERENCE == "AFM":
     results_name += "_AFMref"
 if METHOD in ("frozen", "frozen_sup"):
     results_name += f"_rot{FROZEN_REGION}"
-if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") and SUP_REFERENCE.upper() in ("AFM", "AUTO"):
+if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") and SUP_REFERENCE.upper() in ("AFM", "AUTO"):
     results_name += "_AFMref" if SUP_REFERENCE.upper() == "AFM" else "_autoref"
 if VERTEX == "onsite":
     results_name += "_onsite"
-if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup"):
+if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup"):
     results_name += f"_{SUP_VERTICES}"
 
 
@@ -217,14 +218,14 @@ def main():
         region_weight=REGION_WEIGHT,
         region_wmin=REGION_WMIN,
         vertex=VERTEX,
-        vertices=SUP_VERTICES if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") else "own",
+        vertices=SUP_VERTICES if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") else "region",
         temperature_check=TEMPERATURE_CHECK,
         sparsity_atol=SPARSITY_ATOL,
         builder_kwargs={"axis": TRANSPORT_AXIS},
         **(dict(reference=LKAG_REFERENCE, periodic=PERIODIC, time_reversal=TIME_REVERSAL,
                 kgrid=KGRID) if METHOD == "lkag" else {}),
         **(dict(reference=LKAG_REFERENCE) if METHOD == "frozen" else {}),
-        **(dict(reference=SUP_REFERENCE) if METHOD in ("rkky_sup", "lkag_sup", "frozen_sup") else {}),
+        **(dict(reference=SUP_REFERENCE) if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") else {}),
         longitudinal=LONGITUDINAL and METHOD in ("lkag", "lkag_sup"),
         frozen_region=FROZEN_REGION,
         n_angles=N_ANGLES,

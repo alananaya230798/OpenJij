@@ -5,18 +5,23 @@ nanostructures, such as graphene nanoribbons, from SIESTA/TranSIESTA Hamiltonian
 [sisl](https://github.com/zerothi/sisl). Open boundary conditions (semi-infinite electrodes)
 or a periodic cell; Green's functions on the TranSIESTA complex contour.
 
-| method | reference (propagator) | vertices | builder |
+| method | reference (propagator) | vertices (default `region`, or `own`) | builder |
 |---|---|---|---|
-| `rkky` | pristine ribbon, G0 | own Delta of each single-defect run | `PristineTiled` |
-| `rkky_sup` | superposition of two single-defect runs, spin-averaged G | region Delta | `SuperpositionDyson` |
-| `liechtenstein_sup` (`lkag_sup`) | same superposition, G_up and G_dn (LKAG) | region Delta | `SuperpositionDyson` |
+| `rkky` | pristine ribbon, G0 | carbon Delta of the superposed pair; no adatom term | `SuperpositionDyson` |
+| `rkky_sup` | superposition of two single-defect runs, spin-averaged G_V | + linear adatom term | `SuperpositionDyson` |
+| `liechtenstein_sup` (`lkag_sup`) | same superposition, G_up and G_dn (LKAG) | + Sigma_up - Sigma_dn of the adatom | `SuperpositionDyson` |
 | `liechtenstein` (`lkag`) | two-defect DFT device (FM or AFM file), LKAG | Delta of the device | `DFTDevice` |
 | `liechtenstein`, `periodic=True` | periodic two-defect DFT cell, k points | Delta of the cell | `PeriodicDFT` |
 | `frozen` / `frozen_sup` | as `liechtenstein` / `liechtenstein_sup` | rotation of region i or j | `DFTDevice` / `SuperpositionDyson` |
 
 The LKAG methods compute J from the magnetic force theorem (Liechtenstein et al., JMMM 67, 65
-(1987)). The frozen methods compute the energy curve of a finite rotation E(phi) with the same
+(1987)). The three single-defect methods are successive approximations of one assembled pair
+model: `liechtenstein_sup` is exact in the spin splitting (small angles, frozen fields);
+`rkky_sup` is its weak-field limit (second order around the spin-averaged superposition);
+`rkky` drops the chemical scattering as well. Derivations, with the downfolded adatom vertices:
+The frozen methods compute the energy curve of a finite rotation E(phi) with the same
 reference (Lloyd's formula), which gives the bilinear J' and the biquadratic B of the pair.
+
 
 ## Code structure
 
@@ -30,7 +35,6 @@ reference (Lloyd's formula), which gives the bilinear J' and the biquadratic B o
 | `openjij_run.py` | command-line driver: `python openjij_run.py input.in` |
 | `examples/` | input files (`lkag_H0H1.in`, `defects_sup.in`, `frozen.in`, `periodic.in`) and the cluster scripts |
 | `tutorials/` | 1 LKAG, 2 single-defect methods, 3 benchmark with TB2J, 4 frozen-potential energy |
-| `tests/` | `OpenJij_tests.ipynb`: equivalence with the previous version and checks of the new features |
 
 ## Installation
 
@@ -83,15 +87,36 @@ Relative paths are taken from the folder of the input file.
 
 The tutorials read the repository's `DFT_Files/H_adatom` and `ComplexContour` folders and write to
 `tutorials/results/`. The checks of the restructured code are in `tests/OpenJij_tests.ipynb`
-(set `RUN = False` there to read the stored results instead of recomputing).
+(set `RUN = False` there to read the stored results instead of recomputing); the single-defect
+methods as one chain of approximations (weak-coupling limit, vertex models, downfolding identities)
+in `tests/Vertex_chain_tests.ipynb`.
 
 ## Conventions
 
 * J = (E_FM - E_AFM)/2, J < 0 ferromagnetic; J = 1000 Im sum_z p w K(z) meV with p = -1/(2 pi).
 * Delta = H_up - H_dn of each region (the whole region block; `vertex='onsite'` keeps the
   atomic blocks only, as TB2J).
+* Vertex model (single-defect methods, `vertices`): `'region'` (default) rotates everything inside
+  each disjoint region, the partner's tail included (the LKAG local-moment rotation and the
+  definition of the two-defect DFT device); `'own'` rotates each defect's own single-defect field
+  (independent insertions, the textbook RKKY vertex). Each run prints the model and warns when it is
+  not the most physical one for the method (`rkky`/`rkky_sup` with `'region'`,
+  `liechtenstein_sup`/`frozen_sup` with `'own'`). With `'region'` the second-order methods depend
+  on the reference through the sign of the partner's tail; with `'own'` they do not.
+* Adatoms (explicit split): the spin-averaged adatom Hamiltonian is chemistry, its splitting is
+  magnetism; both are folded exactly onto the carbons (`downfold=True`, default for adatoms in the
+  single-defect methods): G_V carries Sigma_A[H_avg], G_s carries Sigma_A^s; the vertex carries
+  Sigma_up - Sigma_dn (`liechtenstein_sup`, exact), its first-order part (`rkky_sup`,
+  `vertex_downfold='linear'`, exact at second order; `'full'` warns) or nothing (`rkky`: G0 does
+  not couple the adatom).
 * AFM reference: the kernel with signed vertices is -J; OpenJij flips the sign, so both
   references give J in the same convention.
+* `reference='auto'` (Lieb's rule; E. H. Lieb, PRL 62, 1201 (1989)): adatoms on the same
+  sublattice -> FM, on opposite sublattices -> AFM; an adatom group counts n_A - n_B (same sign ->
+  FM, opposite -> AFM; n_A = n_B raises). For `liechtenstein`, `frozen` and the periodic mode it
+  picks `DEVICE_FILES['FM']` or `['AFM']`, so the run is identical to the explicit one (same
+  results name); the rule is printed and stored in `run_config.json` (`reference_rule`).
+  Heteroatoms: give 'FM' or 'AFM'.
 * `reference='both'` returns two **independent** runs (`ReferenceRuns`: `J_FM`, `J_AFM`).
   Combining them is left to the user. For a pair energy E = J' c + B c^2 (c = e_i.e_j):
   J_FM = J' + 2B, J_AFM = J' - 2B and (E_FM - E_AFM)/2 = J', so
@@ -103,10 +128,19 @@ The tutorials read the repository's `DFT_Files/H_adatom` and `ComplexContour` fo
   TB2J's Table 2 combines J and P into J' = 2J - P and B = c0 (P - J)/2; these are not the
   angular biquadratic constants (5 Dec 2026 report), so OpenJij reports P only.
 
+## Local bases: `pz+dpi+dz2[R]`, `pz+dpi+sigma[R]`, `[opt]`
+
+A flat ribbon is symmetric under z -> -z: the pi orbitals (pz, dxz, dyz) do not mix with the
+plane-even ones (s, px, py, dz2, dxy, dx2-y2), so `pz+dpi` is exact for the pristine host. An
+adatom makes its carbon sp3 (pyramidalization 14 deg for H, 2.7 deg on its neighbours): the
+symmetry is broken locally. The local bases keep pz + dxz + dyz everywhere and add a local set on
+the heavy atoms within R (in-plane) of each anchor. H adatoms on the 11-AGNR, n_dist 3, LKAG on
+the two-defect DFT device, deviation from the full SZP basis (6000 orbitals):
+
 ## Recommended defaults
 
-`basis='pz+dpi+dz2[5]'`, `region='disjoint'`, `region_weight='delta'`, `region_wmin=1e-3` (eV),
-`downfold=True` for the single-defect methods, `vertices='region'`, `N_imp=5`, `N_buffer=1`,
+`basis='pz+dpi+sigma[opt]'` (or `[3]`) for adatoms (`'pz+dpi+dz2[5]'` reproduces the previous results), `region='disjoint'`, `region_weight='delta'`, `region_wmin=1e-3` (eV),
+`downfold=True` for adatoms in the single-defect methods (default), `vertices='region'` (default), `N_imp=5`, `N_buffer=1`,
 `sparsity_atol=1e-6`, `fsm_correction=True`, contour at the DFT temperature (checked),
 `reference='both'` for `liechtenstein` and `liechtenstein_sup`, `n_angles=8` for the frozen methods.
 
@@ -173,6 +207,18 @@ oj_periodic.cell_table(run)       # R, anchor distance, J_ij(R), J_ii(R), J_jj(R
 * Periodic mode: `cell_resolved=True` (coupling per cell, self images, unfolded regions;
   `oj_periodic.cell_table`).
 * `liechtenstein_sup`: one LU per spin and energy, only the needed column sets (about 1.9x faster).
+* 7 Dec: basis `pz+dpi+sigma[R]` (2s, 2px, 2py, dz2 near the anchors), radius `[opt]` from the
+  puckering (also for `pz+dpi+dz2`), `reference='auto'` for `liechtenstein`, `frozen` and the
+  periodic mode; periodic local sets use minimum-image distances
+  (`tests/Sigma_basis_tests.ipynb`).
+* 8 Dec: `rkky` runs on the superposition system (same regions and vertices as `rkky_sup`, pristine
+  G0, no adatom vertex term; the old `PristineTiled` "dressed vertex" is legacy and warns);
+  `vertices='region'` default for every single-defect method, `'own'` for all of them, with a printed
+  vertex model and warnings; `reference` for `rkky`; `downfold=None` -> True for adatoms;
+  `rkky_sup` `vertex_downfold='full'` warns; weak-coupling tests (`tests/Vertex_chain_tests.ipynb`);
+  `docs/OpenJij_derivations.pdf`; tutorial 5 (toy model). The `rkky` values stored in
+  `tests/OpenJij_tests.ipynb` (5 Dec) and `tests/Sigma_basis_tests.ipynb` (7 Dec) are those of the
+  legacy dressed-vertex `rkky` with own vertices; `rkky_sup` and `liechtenstein_sup` are unchanged.
 * `calculate_exchange_dyson` default prefactor -1/(2 pi) (as everywhere else; `run_exchange` always
   passed it, so no result changes). `read_contour` is public. `requirements.txt`, `.gitignore`.
 * Removed: `rkky_nm` (nonmagnetic two-defect reference) and the old hydrogen-only names
