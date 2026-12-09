@@ -2686,7 +2686,29 @@ def describe(file, axis=0, z_thresh=0.3) -> None:
 # ============================================================================
 # Vertex regions and Mulliken moments
 # ============================================================================
-VERTEX_MODES = ("full", "onsite")
+# Vertex projection: which matrix elements of the exchange field X = H_up - H_dn belong to the
+# vertex of region i (8 Dec 2026; Martinez-Carracedo et al., arXiv:2309.02558, eqs 13, 97-99):
+#   'lp'     Local Projection (default): V_i = P_i X P_i + 1/2 (P_i X Q_i + Q_i X P_i)
+#            = (P_i X + X P_i)/2. Bonds inside the region whole, bonds crossing its surface half
+#            to each side (Mulliken rule). Complete (V_i + V_j + V_rest = X): a global rotation
+#            costs nothing, and additive: LP(region) = sum of the atomic LPs of its atoms, so
+#            J_ij = sum_{a in i, b in j} J_ab exactly. The vertex lives on the region plus one
+#            bond shell (its support); the supports of i and j share the half i-j bonds.
+#   'block'  P_i X P_i (eq. 99 with A = region; called 'full' before 8 Dec 2026): bonds that
+#            cross a region surface belong to no region and never rotate (sum rule violated by
+#            their weight; <= 0.5 % of J with the default regions, tests/LP_vertex_tests).
+#   'atomic' atomic on-site blocks sum_a P_a X P_a (TB2J's on-site projection; 'onsite' before
+#            8 Dec 2026). Drops every inter-atomic bond, also inside the region (C-H bond of
+#            an adatom): J -13 to -28 %, sum rule broken by 70-2500 % for H adatoms.
+VERTEX_MODES = ("lp", "block", "atomic")
+VERTEX_ALIASES = {"full": "block", "onsite": "atomic", "local": "lp", "local_projection": "lp"}
+VERTEX_TEXT = {
+    "lp": "Local Projection: region block + 1/2 of the bonds crossing its surface",
+    "block": "region block P X P (bonds crossing the surface dropped)",
+    "atomic": "atomic on-site blocks only (TB2J-like)",
+}
+# Share of the field on surface bonds above which a run warns (region boundary matters)
+SURFACE_WARN = 0.10
 
 REGION_MODES = ("disjoint", "radius", "square", "atom_mask")
 
@@ -2914,19 +2936,79 @@ def format_moment_report(rep: dict, labels=("i", "j")) -> str:
 # Vertex blocks
 # ---------------------------------------------------------------------------
 def check_vertex(vertex: str) -> str:
-    if vertex not in VERTEX_MODES:
-        raise ValueError(f"vertex must be one of {VERTEX_MODES}, not {vertex!r}")
-    return vertex
+    """Canonical vertex projection: 'lp', 'block' or 'atomic' (old names 'full' -> 'block',
+    'onsite' -> 'atomic' are accepted)."""
+    v = VERTEX_ALIASES.get(str(vertex).lower().strip(), str(vertex).lower().strip())
+    if v not in VERTEX_MODES:
+        raise ValueError(f"vertex must be one of {VERTEX_MODES} (aliases {VERTEX_ALIASES}), "
+                         f"not {vertex!r}")
+    return v
+
+def lp_weights(rows, cols, inside):
+    """LP weight of the elements (rows, cols): 1 inside the region, 1/2 on a bond crossing its
+    surface, 0 outside. inside: boolean mask over the index space."""
+    a, b = inside[rows], inside[cols]
+    return np.where(a & b, 1.0, np.where(a | b, 0.5, 0.0))
+
+def lp_vertex(X, region, block=None, tol: float = 0.0):
+    """Local Projection of the field X on a region (see VERTEX_MODES):
+    V = P X P + 1/2 (P X Q + Q X P) = (P X + X P)/2.
+
+    X      : (n, n) exchange field (sparse or dense), the index space of `region`
+    region : orbital indices of the region (in X's index space)
+    block  : optional (len(region), len(region)) block that replaces P X P (the own
+             single-defect vertex of vertices='own'); the crossing bonds come from X
+    tol    : |X_ab| <= tol is not a bond (keeps the support from growing on numerical noise)
+    Returns dict(D, support, region, pos, Xr, Xc, share):
+      D       (len(support),)*2 CSR, the LP vertex on its support (sorted orbitals)
+      pos     positions of the region orbitals inside the support
+      Xr, Xc  F[region, support], F[support, region] (CSR) of the field F = X with its region
+              block replaced by `block`: V = (P F + F P)/2; the pieces of the
+              orbital-resolved LP kernel (oj_exchange.lp_orbital_contribution)
+      share   ||crossing bonds||_F / ||region block||_F (surface diagnostic)"""
+    region = np.unique(np.asarray(region, dtype=int))
+    M = sparse.coo_matrix(X)
+    n = M.shape[0]
+    inside = np.zeros(n, dtype=bool)
+    inside[region] = True
+    keep = (np.abs(M.data) > tol) & (inside[M.row] | inside[M.col])
+    r, c, v = M.row[keep], M.col[keep], M.data[keep]
+    if block is not None:                       # F = X - P X P + block
+        Bk = sparse.coo_matrix(block)
+        out_ = ~(inside[r] & inside[c])
+        r = np.concatenate([r[out_], region[Bk.row]])
+        c = np.concatenate([c[out_], region[Bk.col]])
+        v = np.concatenate([v[out_], Bk.data])
+    w = lp_weights(r, c, inside)
+    support = np.union1d(region, np.union1d(r, c)).astype(int)
+    loc = np.full(n, -1, dtype=int)
+    loc[support] = np.arange(len(support))
+    nb, nr = len(support), len(region)
+    D = sparse.coo_matrix((w * v, (loc[r], loc[c])), shape=(nb, nb)).tocsr()
+    pos = loc[region]
+    rloc = np.full(n, -1, dtype=int)
+    rloc[region] = np.arange(nr)
+    rows_in, cols_in = inside[r], inside[c]
+    Xr = sparse.coo_matrix((v[rows_in], (rloc[r[rows_in]], loc[c[rows_in]])), shape=(nr, nb)).tocsr()
+    Xc = sparse.coo_matrix((v[cols_in], (loc[r[cols_in]], rloc[c[cols_in]])), shape=(nb, nr)).tocsr()
+    cross = w < 1.0
+    share = (float(np.sqrt(np.sum(np.abs(v[cross]) ** 2)))
+             / max(float(np.sqrt(np.sum(np.abs(v[~cross]) ** 2))), 1e-300))
+    return dict(D=D, support=support, region=region, pos=pos, Xr=Xr, Xc=Xc, share=share)
+
+def surface_share(X, region, tol: float = 0.0) -> float:
+    """||bonds of X crossing the surface of `region`||_F / ||P X P||_F."""
+    return lp_vertex(X, region, tol=tol)["share"]
 
 def onsite_vertex(D, atoms):
-    """Keep only the atomic on-site blocks of a vertex (TB2J-style exchange field).
+    """Keep only the atomic on-site blocks of a vertex (TB2J-style exchange field;
+    vertex='atomic').
 
     D     : (n, n) vertex on n orbitals (sparse or dense)
     atoms : (n,) atom index of every orbital
     Returns a CSR matrix with D[a, b] = 0 whenever the orbitals a and b belong to
-    different atoms. 'full' (the default everywhere) keeps the whole region block:
-    a rigid rotation of a region rotates the inter-atomic elements of H_up - H_dn
-    too. With 'onsite', the sum over atom pairs equals TB2J's
+    different atoms. 'block' keeps the whole region block, 'lp' (default) adds half of the
+    bonds crossing the region surface. With 'atomic', the sum over atom pairs equals TB2J's
     J_OpenJij(I, J) = -2 sum_{a in I, b in J, R} sign(m_a m_b) J^TB2J_ab(R).
     """
     from scipy import sparse
@@ -2934,6 +3016,8 @@ def onsite_vertex(D, atoms):
     M = sparse.coo_matrix(D)
     keep = atoms[M.row] == atoms[M.col]
     return sparse.csr_matrix((M.data[keep], (M.row[keep], M.col[keep])), shape=M.shape)
+
+atomic_vertex = onsite_vertex          # vertex='atomic' (name since 8 Dec 2026)
 
 
 # ============================================================================
@@ -3434,6 +3518,9 @@ class Device(_PlotMixin):
     # Extra calculate_exchange arguments of 'rkky' with downfolded adatoms
     # (downfold, adatom_i/j, mapped_c_orbs_i/j); empty without downfolding.
     downfold_kwargs: Dict = field(default_factory=dict)
+    # Vertex projection applied by oj_exchange.project_vertices: {'vertex': name,
+    # 'block_sets': the block vertices as built, method: [lp_vertex dicts of i, j]}
+    vertex_data: Dict = field(default_factory=dict)
 
     def _check(self, method: str) -> str:
         method = canonical_method(method)
@@ -3472,6 +3559,12 @@ class Device(_PlotMixin):
         default = (np.array_equal(self.left_orbs, np.arange(nl))
                    and np.array_equal(self.right_orbs, np.arange(no - nr, no)))
         extra = dict(self.downfold_kwargs) if method == "rkky" else {}
+        lp = self.vertex_data.get(method)
+        if lp is not None:                     # projection applied (oj_exchange.project_vertices)
+            extra.update(regions=tuple(d["region"] for d in lp),
+                         vertex_projection=self.vertex_data.get("vertex", "block"))
+            if self.vertex_data.get("vertex") == "lp":
+                extra["lp_fields"] = tuple((d["Xr"], d["Xc"], d["pos"]) for d in lp)
         return dict(
             # calculate_exchange knows the kernels 'rkky' (one propagator) and 'liechtenstein'
             method=KERNEL[method], H_ref=H_ref,
@@ -4090,7 +4183,6 @@ class Superposition(PristineTiled):
     kind = "superposition"
     methods = ("rkky_sup", "liechtenstein_sup")
 
-    print("Old version: use Dyson methods now")
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
                  embed_radius: Optional[float] = None, align="ends",
                  align_radius: Optional[float] = None, delta_scale: float = 1.0,
@@ -5016,7 +5108,8 @@ def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
     if isinstance(orbitals, str):
         if orbitals != "region":
             raise ValueError("orbitals must be None, 'region' or an array of device orbitals")
-        orbitals = np.union1d(*[np.asarray(o) for o in obj.vertices(method)[1]])
+        regs = kw.get("regions") or obj.vertices(method)[1]     # regions, not LP supports
+        orbitals = np.union1d(*[np.asarray(o) for o in regs])
     return calculate_dos_embedding(
         method=kw["method"], H_ref=kw["H_ref"], HamL=kw["HamL"], semi_L=kw["semi_L"],
         HamR=kw["HamR"], semi_R=kw["semi_R"], energies=energies, nk=nk,
@@ -5161,13 +5254,23 @@ class DysonSystem(_PlotMixin):
     anchor_distance: float
     downfold: bool
     info: Dict = field(default_factory=dict)
+    # s_k Delta_k of each defect embedded on R (crossing bonds of the LP of vertices='own')
+    own_fields: Optional[List["sparse.csr_matrix"]] = None
+    # Vertex projection applied by oj_exchange.project_vertices ('lp': loc are the supports,
+    # vertex_data['regions'] the regions, vertex_data[model] the LP pieces per defect)
+    vertex_data: Dict = field(default_factory=dict)
 
     methods = DYSON_METHODS
 
     @property
     def orbs(self):
-        """Vertex orbitals of i and j in device indices."""
+        """Vertex orbitals of i and j in device indices (supports with vertex='lp')."""
         return [self.R[l] for l in self.loc]
+
+    @property
+    def regions(self):
+        """Vertex regions of i and j, local in R (= loc unless an LP projection was applied)."""
+        return list(self.vertex_data.get("regions", self.loc))
 
     def summary(self) -> str:
         lines = [f"Dyson superposition system: device {self.H.na} atoms / {self.H.no} orbitals, "
@@ -5248,7 +5351,7 @@ class SuperpositionDyson(Superposition):
         dH_diff = sparse.csr_matrix((n, n))
         dS = sparse.csr_matrix((n, n))
         support = np.zeros(n, dtype=int)
-        per_defect, folded, shifts, rmss = [], [], [], []
+        per_defect, folded, shifts, rmss, own_dev = [], [], [], [], []
 
         ds = [self._prepare(spec, hg, a) for spec, a in zip(self.specs, host_anchors)]
         protected = [self._coupled_host_atoms(d) for d in ds] if self.downfold else None
@@ -5297,6 +5400,7 @@ class SuperpositionDyson(Superposition):
             up, dn = embed(H_up), embed(H_dn)
             dH_avg = dH_avg + 0.5 * (up + dn) - host_part(H0m)
             dH_diff = dH_diff + (up - dn)
+            own_dev.append((up - dn).tocsr())          # s_k Delta_k (LP of vertices='own')
             if S_host is not None:
                 dS = dS + embed(S_def) - host_part(S_host)
             support += dev_emb
@@ -5403,7 +5507,8 @@ class SuperpositionDyson(Superposition):
                       vertex_overlap_orbitals=0, reference=self.reference_used,
                       reference_rule=self.reference_rule, spin_signs=self.spin_signs,
                       vertices=self.vertices, region_moments_muB=moment_report,
-                      region_text=self._region_text(), basis=self.basis))
+                      region_text=self._region_text(), basis=self.basis),
+            own_fields=[sub(M) for M in own_dev])
         data = [p["d"] for p in per_defect]
         tails = _vertex_tails({"own": (own_v, list(system.orbs)), "region": (tot_v, list(system.orbs))},
                               left, right)

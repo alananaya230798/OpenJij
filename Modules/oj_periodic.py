@@ -7,7 +7,10 @@
       reduced sisl Hamiltonian, overlap and k grid, converted to the OpenJij convention:
           J_OpenJij(I, J) = -2 sum_{a in I, b in J, R} sign(m_a m_b) J^TB2J_ab(R)
       (TB2J: E = -sum_{i != j} J_ij e_i.e_j, pairs twice, J > 0 FM). Identical when the
-      inter-atomic part of Delta inside each region is dropped (vertex='onsite').
+      inter-atomic part of Delta inside each region is dropped (vertex='atomic', old 'onsite').
+  Vertex projections as in the device methods (oj_device.VERTEX_MODES): 'lp' (default) adds
+      half of every bond crossing a region surface, through the cell boundary too (the real-
+      space field of all supercells), so the vertex lives on region + one bond shell.
 TB2J, HamiltonIO and ase are optional: imported on first use of the bridge only.
 """
 from __future__ import annotations
@@ -83,17 +86,25 @@ class PeriodicDevice:
     H: "sisl.Hamiltonian"                       # reduced basis, nsc of the DFT run
     defects: tuple
     anchors: Tuple[int, int]
-    orbs: List[np.ndarray]                      # region orbitals (I, J)
-    Deltas: List[sparse.csr_matrix]             # R = 0 region blocks (plots / inspection)
+    orbs: List[np.ndarray]                      # vertex orbitals (I, J): supports with 'lp'
+    Deltas: List[sparse.csr_matrix]             # R = 0 vertex blocks (plots / inspection)
     distance: float
     anchor_distance: float
     kgrid: Tuple[int, float]
     axis: int = 0
-    vertex: str = "full"
+    vertex: str = "lp"
     kind: str = "periodic"
     methods: Tuple[str, ...] = ("liechtenstein",)
     info: Dict = field(default_factory=dict)
     vertex_sets: Dict = field(default_factory=dict)
+    regions: List[np.ndarray] = field(default_factory=list)   # region orbitals (I, J)
+    vertex_data: Dict = field(default_factory=dict)
+
+    def lp_weights(self, k: int) -> np.ndarray:
+        """(n_s, n_s) weights of the LP on the support of region k: 1 inside, 1/2 crossing."""
+        inside = np.isin(self.orbs[k], self.regions[k])
+        return ojd.lp_weights(np.arange(len(inside))[:, None], np.arange(len(inside))[None, :],
+                              inside)
 
     @property
     def left_orbs(self):                        # no electrodes (plots)
@@ -131,7 +142,7 @@ class PeriodicDFT:
     def __init__(self, file, basis: str = "pz", defect_type: str = "adatom", species="H", Z=5,
                  z_thresh: float = 0.3, group_cutoff: float = 3.0, axis: int = 0,
                  region: str = "disjoint", weight: str = "delta", w_min: float = 1e-3,
-                 mulliken_column: int = 2, kgrid=None, vertex: str = "full",
+                 mulliken_column: int = 2, kgrid=None, vertex: str = "lp",
                  verbose: bool = True, **unused):
         if region != "disjoint":
             raise ValueError("the periodic mode supports region='disjoint' only")
@@ -186,15 +197,29 @@ class PeriodicDFT:
         w = wd if self.weight == "delta" else np.abs(m_dev)
         _, kept = ojd.partition(g.xyz, centres, w, assign="nearest", w_min=self.w_min,
                                periodic=(self.axis, L))
-        orbs = [np.concatenate([g.a2o(a, all=True) for a in k]).astype(int) for k in kept]
+        regions = [np.sort(np.concatenate([g.a2o(a, all=True) for a in k]).astype(int)) for k in kept]
         Hl = Hb.copy(); Hl.set_nsc([1, 1, 1])
         D0 = (Hl.Hk(spin=0, format="csr") - Hl.Hk(spin=1, format="csr")).tocsr()
-        Deltas = []
-        for o in orbs:
-            D = sparse.csr_matrix(D0[o][:, o])
-            if self.vertex == "onsite":
-                D = ojd.onsite_vertex(D, g.o2a(o))
+        # bonds of the real-space field X(R) of every supercell, folded into the cell
+        Xall = sparse.coo_matrix(Hb.tocsr(0) - Hb.tocsr(1))
+        Xfold = sparse.coo_matrix((np.abs(Xall.data), (Xall.row, Xall.col % Hb.no)),
+                                  shape=(Hb.no, Hb.no)).tocsr()
+        Deltas, orbs, shares = [], [], []
+        for o in regions:
+            if self.vertex == "lp":
+                d = ojd.lp_vertex(Xfold + Xfold.T, o, tol=1e-8)   # support: region + bonded
+                sup = d["support"]
+                inside = np.isin(sup, o)
+                W = ojd.lp_weights(np.arange(len(sup))[:, None], np.arange(len(sup))[None, :], inside)
+                D = sparse.csr_matrix(D0[sup][:, sup].toarray() * W)
+                orbs.append(sup)
+            else:
+                D = sparse.csr_matrix(D0[o][:, o])
+                if self.vertex == "atomic":
+                    D = ojd.onsite_vertex(D, g.o2a(o))
+                orbs.append(o)
             Deltas.append(D)
+            shares.append(ojd.lp_vertex(Xfold, o, tol=1e-8)["share"])
         dvec = g.xyz[anchors[1]] - g.xyz[anchors[0]]
         dvec[self.axis] = (dvec[self.axis] + L / 2) % L - L / 2
         cvec = centres[1] - centres[0]
@@ -202,7 +227,9 @@ class PeriodicDFT:
         rep = ojd.region_moment_report({f"periodic cell ({src})": m_dev}, kept)
         dev = PeriodicDevice(Hb, resolved, anchors, orbs, Deltas, float(np.linalg.norm(cvec)),
                              float(np.linalg.norm(dvec)), self.kgrid, self.axis, self.vertex,
+                             regions=regions,
                              info=dict(file=str(self.file), original_atoms=orig,
+                                       vertex_projection=self.vertex, surface_share=tuple(shares),
                                        region_text="disjoint (nearest, minimum image; " + (
                                            f"||Delta_aa||_F >= {1000 * self.w_min:g} meV)"
                                            if self.weight == "delta" else
@@ -264,8 +291,9 @@ class PeriodicDFT:
 # (i with its own copy at R != 0) use the same formula with j -> i. At R = 0 the i-i (j-j) entry is
 # the intra-region binding (1/2) sum_{a != b} J_ab over pairs of different atoms of the region,
 # kept FOR COMPARISON ONLY (e.g. with an atomistic TB2J model): a rigidly rotated region does not
-# feel it, so it is not part of any defect-defect coupling. With vertex='onsite' it equals the
-# atomistic sum exactly; with 'full' the split of the inter-atomic Delta is Mulliken-type.
+# feel it, so it is not part of any defect-defect coupling. With vertex='atomic' it equals the
+# atomistic sum exactly; with 'lp' it is the sum over pairs of atomic LP vertices (exact atom-pair
+# J_ab of the LP); with 'block' the inter-atomic Delta is split by the propagator indices.
 # R runs over the N_k values allowed by the grid (-4..4 for 9 k); longer-range terms alias.
 # Same construction as the R-resolved J_ab(R) of TB2J (He et al., CPC 264, 107938 (2021)).
 
@@ -290,9 +318,11 @@ def unfold_shifts(H, orbs, anchor: int, axis: int = 0, tol: float = 1e-3) -> np.
                          "unique cluster (region longer than the cell); use a larger region_wmin")
     return T
 
-def unfolded_vertex(H, orbs, T, axis: int = 0, onsite: bool = False) -> sparse.csr_matrix:
+def unfolded_vertex(H, orbs, T, axis: int = 0, onsite: bool = False,
+                    weights=None) -> sparse.csr_matrix:
     """Dt[a, b] = Delta_{a 0, b (T_b - T_a)} with Delta = H_up - H_dn (real space, the sisl
-    supercell blocks); onsite=True keeps only the blocks of a single atom (vertex='onsite')."""
+    supercell blocks); onsite=True keeps only the blocks of a single atom (vertex='atomic');
+    weights: (n, n) factors of the LP (1 inside the region, 1/2 on crossing bonds)."""
     g = H.geometry
     orbs = np.asarray(orbs, dtype=int); T = np.asarray(T, dtype=int)
     D = (H.tocsr(0) - H.tocsr(1)).tocsr()               # (no, no * n_supercells)
@@ -310,6 +340,8 @@ def unfolded_vertex(H, orbs, T, axis: int = 0, onsite: bool = False) -> sparse.c
     if onsite:
         a = g.o2a(orbs)
         out[a[:, None] != a[None, :]] = 0.0
+    if weights is not None:
+        out = out * np.asarray(weights)
     return sparse.csr_matrix(out)
 
 def cell_table(result, digits: int = 5, show: bool = True):
@@ -350,8 +382,10 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
                                 reference_sign: int = 1):
     """ExchangeResult of LKAG on the periodic cell (see the module docstring).
 
-    The vertex is D(k) on the region orbitals ('full', the whole region block) or its
-    atomic on-site blocks ('onsite', dev.vertex). (k, z) pairs are distributed over
+    The vertex is D(k) on its support with the projection dev.vertex: 'lp' (region block +
+    half of the bonds crossing the region surface, also through the cell boundary), 'block'
+    (the region block) or 'atomic' (atomic on-site blocks). With 'lp' the orbital-resolved
+    arrays are on the regions (orbital LP vertices). (k, z) pairs are distributed over
     the MPI ranks of `comm`; rank 0 returns the result, the others None.
     verbose: True -> run header and result (rank 0); 2 -> also one line per (k, z).
     header : optional [(label, value)] rows printed after 'Method' in the run header.
@@ -372,10 +406,19 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         raise ValueError("the periodic mode supports orbital_kernel='classes' or 'none'")
     H, ax = dev.H, dev.axis
     g = H.geometry
-    oI, oJ = (np.asarray(o, dtype=int) for o in dev.orbs)
+    oI, oJ = (np.asarray(o, dtype=int) for o in dev.orbs)       # vertex supports
     nI, nJ = len(oI), len(oJ)
     cols = np.concatenate([oI, oJ])
     atoms_I, atoms_J = g.o2a(oI), g.o2a(oJ)
+    vtx = ojd.check_vertex(dev.vertex)
+    regs = dev.regions if len(dev.regions) else [oI, oJ]
+    rI, rJ = (np.asarray(r, dtype=int) for r in regs)
+    lp = vtx == "lp"
+    if lp:
+        WI, WJ = dev.lp_weights(0), dev.lp_weights(1)
+        pI, pJ = np.searchsorted(oI, rI), np.searchsorted(oJ, rJ)
+    lp_orb = lp and orbital_resolved
+    oI_out, oJ_out = (rI, rJ) if lp_orb else (oI, oJ)          # orbitals of the orbital arrays
     n_k, shift = dev.kgrid
     kpts, kw_full = monkhorst_pack_1d(n_k, shift)
     if time_reversal:
@@ -395,10 +438,10 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         tasks = [(ik, ie) for ik in range(len(klist)) for ie in range(len(z))][rank::size]
     K = np.zeros((len(klist), len(z)), dtype=complex)
     KP = np.zeros((len(klist), len(z)), dtype=complex) if longitudinal else None
-    orb = np.zeros((nI, nJ), dtype=complex) if orbital_resolved else None
+    orb = np.zeros((len(oI_out), len(oJ_out)), dtype=complex) if orbital_resolved else None
     if orbital_resolved and orbital_kernel == "classes":
-        lab_i, names_i = ojd.orbital_class_labels(g, oI)
-        lab_j, names_j = ojd.orbital_class_labels(g, oJ)
+        lab_i, names_i = ojd.orbital_class_labels(g, oI_out)
+        lab_j, names_j = ojd.orbital_class_labels(g, oJ_out)
         cls = np.zeros((1, len(z), len(names_i), len(names_j)), dtype=complex)   # k-summed
     else:
         cls = None
@@ -409,9 +452,14 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         # unfolded regions (constant vertices) and the R values of the grid
         Ti = unfold_shifts(H, oI, dev.anchors[0], ax)
         Tj = unfold_shifts(H, oJ, dev.anchors[1], ax)
-        onsite = dev.vertex == "onsite"
-        Dti = unfolded_vertex(H, oI, Ti, ax, onsite)
-        Dtj = unfolded_vertex(H, oJ, Tj, ax, onsite)
+        onsite = vtx == "atomic"
+        Dti = unfolded_vertex(H, oI, Ti, ax, onsite, weights=WI if lp else None)
+        Dtj = unfolded_vertex(H, oJ, Tj, ax, onsite, weights=WJ if lp else None)
+        if lp:                                             # unfolded field rows / cols (R = 0 split)
+            Xti = unfolded_vertex(H, oI, Ti, ax).tocsr()
+            Xtj = unfolded_vertex(H, oJ, Tj, ax).tocsr()
+            ft = {"I": (Xti[pI].tocsr(), Xti[:, pI].tocsr(), pI),
+                  "J": (Xtj[pJ].tocsr(), Xtj[:, pJ].tocsr(), pJ)}
         Rs = np.arange(n_k) - n_k // 2                     # N_k consecutive cells (-4..4 for 9 k)
         nR = len(Rs)
         mR = {int(r): m for m, r in enumerate(Rs)}
@@ -422,7 +470,7 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         u_ax, L_ax = _axis_coordinate(g, ax)
         xa_i = float(g.xyz[dev.anchors[0]] @ u_ax); xa_j = float(g.xyz[dev.anchors[1]] @ u_ax)
         cell_dist = np.abs(xa_j + Rs * L_ax - xa_i)        # anchor distance along the axis, per R
-        at_i, at_j = g.o2a(oI), g.o2a(oJ)                  # atom of each region orbital (R = 0 split)
+        at_i, at_j = g.o2a(oI_out if lp else oI), g.o2a(oJ_out if lp else oJ)   # R = 0 split atoms
         F = None
     t0 = time.perf_counter()
     if verbose and rank == 0:
@@ -433,8 +481,10 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
             kt += f", {len(klist)} after time-reversal folding (k, -k)"
         rows = [("Transport axis", f"{ax} (periodic, no electrodes)"),
                 ("k points", kt),
-                ("Vertex orbitals", f"i={nI}, j={nJ} (overlap {np.intersect1d(oI, oJ).size}), "
-                                    f"vertex '{dev.vertex}'"),
+                ("Vertex orbitals", (f"regions i={len(rI)}, j={len(rJ)}; supports i={nI}, j={nJ} "
+                                     f"(shared {np.intersect1d(oI, oJ).size}: half i-j bonds)") if lp else
+                                    f"i={nI}, j={nJ} (overlap {np.intersect1d(oI, oJ).size})"),
+                ("Vertex projection", oje._projection_text(vtx, dev.info.get("surface_share"))),
                 ("Contour energies", f"{len(z)}" + (f" on {size} ranks" if size > 1 else "")),
                 ("Prefactor", f"{p.real:.6f}")]
         oje.print_exchange_header("liechtenstein (periodic)", rows, header)
@@ -449,9 +499,15 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
             S = sparse.csc_matrix(H.Sk(k=kv), dtype=complex)
             D = (Hu - Hd).tocsr()
             DI, DJ = D[oI][:, oI], D[oJ][:, oJ]
-            if dev.vertex == "onsite":
+            if vtx == "atomic":
                 DI, DJ = ojd.onsite_vertex(DI, atoms_I), ojd.onsite_vertex(DJ, atoms_J)
-            mats, cur_k = (Hu, Hd, S, DI.tocsr(), DJ.tocsr()), ik
+            elif lp:
+                DI = sparse.csr_matrix(DI.multiply(WI))
+                DJ = sparse.csr_matrix(DJ.multiply(WJ))
+            # LP field pieces of this k: X[region, support], X[support, region]
+            fk = ((D[rI][:, oI].tocsr(), D[oI][:, rI].tocsr(), pI),
+                  (D[rJ][:, oJ].tocsr(), D[oJ][:, rJ].tocsr(), pJ)) if lp_orb else None
+            mats, cur_k = (Hu, Hd, S, DI.tocsr(), DJ.tocsr(), fk), ik
             if cell_resolved:
                 cache[ik] = mats
                 # gauge check of the unfolding: D(k) = U^+ Dt U, U = diag(e^{2 pi i k T})
@@ -460,7 +516,7 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
                     diff = np.abs(Dk.toarray() - np.conj(e)[:, None] * Dt.toarray() * e[None, :]).max()
                     scale = np.abs(Dt.data).max() if Dt.nnz else 1.0          # empty vertex: absolute error
                     gauge_err[n_] = max(gauge_err[n_], diff / max(scale, 1e-300))
-        Hu, Hd, S, DI, DJ = mats
+        Hu, Hd, S, DI, DJ, fk = mats
         zz = z[ie]
         if time_reversal or longitudinal or cell_resolved:   # all four blocks I/J of both spins
             Xu = splu((zz * S - Hu).tocsc()).solve(R_all)[cols]
@@ -501,8 +557,12 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
                             else:                          # R = 0: intra-region binding (comparison only)
                                 # (1/2) sum over pairs of DIFFERENT atoms a != b of the region (outer
                                 # orbital indices; the a = b terms are self-interaction, not pairs).
-                                # With vertex='onsite' this is exactly the sum of the atomistic J_ab
-                                # of TB2J inside the region; with 'full' it is a Mulliken-type split.
+                                # With vertex='atomic' this is exactly the sum of the atomistic J_ab
+                                # of TB2J inside the region; with 'lp' the pairs of atomic LP vertices
+                                # (lp_orbital_contribution, exact atom-pair J_ab); 'block': G-index split.
+                                if lp:
+                                    key = "I" if row == 1 else "J"
+                                    C = oje.lp_orbital_contribution(F[kup][m], F[kdn][mm], ft[key], ft[key])
                                 Kcell[row, m, ie] = p_self * w[ie] * 0.5 * np.sum(C[at[:, None] != at[None, :]])
                     F = None
         else:
@@ -511,12 +571,20 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         x = np.asarray((DJ.T @ Gu_IJ.T).T)                 # G_up_IJ D_J
         y = np.asarray((DI.T @ Gd_JI.T).T)                 # G_dn_JI D_I
         contrib = x * y.T                                  # (nI, nJ); sum = Tr[D_I G_IJ D_J G_JI]
+        if lp_orb:                                         # orbital LP vertices on the regions
+            c_orb = oje.lp_orbital_contribution(Gu_IJ, Gd_JI, *fk)
         if partner[ik]:                                    # the -k point, exactly
             xm = np.asarray((DJ @ Gu_JI).T)                # G_up_IJ(-k) D_J(-k)
             ym = np.asarray((DI @ Gd_IJ).T)                # G_dn_JI(-k) D_I(-k)
             contrib = 0.5 * (contrib + xm * ym.T)
+            if lp_orb:                                     # X(-k) = X(k)^T
+                (XrI, XcI, _), (XrJ, XcJ, _) = fk
+                c_orb = 0.5 * (c_orb + oje.lp_orbital_contribution(
+                    Gu_JI.T, Gd_IJ.T, (XcI.T.tocsr(), XrI.T.tocsr(), pI), (XcJ.T.tocsr(), XrJ.T.tocsr(), pJ)))
         wc = p * w[ie]
         K[ik, ie] = wc * contrib.sum()                     # per k (k weight applied in J)
+        if lp_orb:
+            contrib = c_orb
         if KP is not None:                                 # same-spin kernel; equal at k and -k
             yu = np.asarray((DI.T @ Gu_JI.T).T)            # G_up_JI D_I
             xd = np.asarray((DJ.T @ Gd_IJ.T).T)            # G_dn_IJ D_J
@@ -548,7 +616,8 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         method="liechtenstein", J_meV=float(np.dot(kw, J_k)), J_k_meV=J_k,
         kpoints=kp3, k_weights=kw, energies=z, contour_weights=w, weighted_kernel_kE=K,
         J_orb_meV=None if orb is None else 1000.0 * np.imag(orb), prefactor=p,
-        orb_i=oI, orb_j=oJ, distance=dev.anchor_distance, P_meV=P, weighted_P_kernel_kE=KP,
+        orb_i=np.array(oI_out), orb_j=np.array(oJ_out), distance=dev.anchor_distance, P_meV=P,
+        weighted_P_kernel_kE=KP, vertex=vtx, support_i=oI.copy(), support_j=oJ.copy(),
         weighted_class_kernel_kE=cls,
         class_names_i=None if cls is None else tuple(names_i),
         class_names_j=None if cls is None else tuple(names_j))
@@ -781,7 +850,7 @@ def tb2j_from_run(run, smearing_K=None, nz=None, output_path=None, compact=True)
     smearing_K : default = temperature of the run's contour; nz default: 200 below
           80 K, else 100 (Ozaki CFR; TB2J keeps bands up to E_F + 5.1 eV).
     Returns dict(tb2j=TB2JResult, J_tb2j=region J from TB2J (on-site vertex, meV),
-    J_openjij=run.J_meV, vertex=run's vertex, n_spins, smearing_K, nz).  With vertex='onsite'
+    J_openjij=run.J_meV, vertex=run's vertex, n_spins, smearing_K, nz).  With vertex='atomic'
     in the run the two numbers agree up to TB2J's band window (G from the bands below
     E_F + 5.1 eV only: 0.5-0.6 % for the H-adatom ribbons) and the different contours; on the
     same bands they agree to 1e-6 (benchmark of 19 Nov 2026)."""
@@ -795,7 +864,7 @@ def tb2j_from_run(run, smearing_K=None, nz=None, output_path=None, compact=True)
     T = smearing_K if smearing_K is not None else float(run.contour.get("T") or 100.0)
     nz = nz if nz is not None else (200 if T < 80 else 100)
     g = obj.H.geometry
-    I, J = (np.unique(g.o2a(o)) for o in obj.orbs)
+    I, J = (np.unique(g.o2a(o)) for o in (obj.regions if len(obj.regions) else obj.orbs))
     mag = np.sort(np.concatenate([I, J]))
     kmesh = [1, 1, 1]
     kmesh[obj.axis] = n_k
@@ -803,5 +872,5 @@ def tb2j_from_run(run, smearing_K=None, nz=None, output_path=None, compact=True)
                    output_path=output_path)
     sign = -1.0 if run.config.get("reference") == "AFM" else 1.0      # same convention as OpenJij
     return dict(tb2j=res, J_tb2j=sign * region_J(res, I, J), J_openjij=run.J_meV,
-                vertex=run.config.get("vertex", "full"), n_spins=len(mag), smearing_K=T, nz=nz)
+                vertex=ojd.check_vertex(run.config.get("vertex", "full")), n_spins=len(mag), smearing_K=T, nz=nz)
 

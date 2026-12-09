@@ -12,10 +12,10 @@ pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
 cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
 
 method          lkag_sup                 # scanned; rkky_sup also available
-pairs           H0-H0 H0-H1 H0-H2 H0-H3
+pairs           H1-H0 H1-H1 H1-H2 H1-H3
 N_imp             5
 N_buffer          1
-n_dist          2 3 4                    # cells between the anchors
+n_dist          2 3 4 5 6                      # cells between the anchors
 reference       both                     # FM and AFM superpositions (rkky too: 'region'
                                          # vertices carry the sign of the partner's tail)
 basis             pz+dpi+sigma[5]
