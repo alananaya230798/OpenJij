@@ -1,46 +1,35 @@
 # OpenJij input: single-defect methods (superposition of two single-defect DFT runs)
-system_name     7AGNR
-pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
+system_name     2B-7AGNR
+pristine_file   /home/Magnetic_Interactions/Boron_heteroatoms/7AGNR/Siesta/siesta.fdf
 
+# Single Boron Files
 %block defect_files
-  B1   /home/cluster_mount/J_GNRs/GNR_H0/siesta/siesta.fdf
-  B2   /home/cluster_mount/J_GNRs/GNR_H1/siesta/siesta.fdf  
+  B1   /home/cluster_mount/J_GNRs/Boron_Systems/1B-7AGNR_19/B1/Siesta_SP/siesta.fdf
+  B2   /home/cluster_mount/J_GNRs/Boron_Systems/1B-7AGNR_19/B2/Siesta_SP/siesta.fdf
 %endblock defect_files
 
-
-cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
-
-method          lkag_sup
-
-defect_type     heteroatom
-adatom_species  B
-group_cutoff    0.1                      
-pairs           B1-B1 B2-B2
-N_imp           5
-N_buffer        1
-n_dist          2 3 4 5 6                
-reference       both
-               
-basis             pz+dpi
-mu                auto     
-in_gap_check      warn              
-
-vertex_field      region                
-vertex_projection lp                     
-region            disjoint
-region_assign     nearest
-
-lead_eta          1e-5      
-self_energy_mode  compute
-
+cc_file            ../ComplexContour/CC_40eV.TSCCEQ-Elec
+method             lkag_sup
+defect_type        heteroatom
+adatom_species     B                     
+pairs              B1-B1 B2-B2
+N_imp              10
+N_buffer           1
+n_dist             2 3 4 5 6                
+reference          both            
+basis              pz+dpi
+mu                 auto     
+in_gap_check       warn              
+vertex_field       region                
+vertex_projection  lp                     
+region             disjoint
+region_assign      nearest
+lead_eta           1e-5      
+self_energy_mode   compute
 align              vb
-region_wmin        1e-3
+region_wmin        1e-4
 sparsity_atol      1e-6
 temperature_check  error 
-
-orbital_resolved  false
-folder            ../Results/BoronHeteroatoms/LKAG_sup
-write_results     true
-
-
-
+orbital_resolved   false
+folder             ../Results/BoronHeteroatoms/LKAG_sup
+write_results      true

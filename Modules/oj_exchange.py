@@ -2488,6 +2488,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                 raise ValueError("The two-defect DFT devices only support region_assign='nearest'")
         else:
             extra["assign"] = region_assign or "dominant"
+            for k in ("group_cutoff", "adatom_group_cutoff"):   # two-defect file detection only
+                extra.pop(k, None)
         if builder_name == "SuperpositionDyson":
             builder = SuperpositionDyson(H_0, specs, n_dist, basis=basis, N_imp=N_imp,
                                          N_buffer=N_buffer, region=region, radius=radius,
@@ -3088,6 +3090,13 @@ def read_input(path) -> dict:
                                                                  "defect_i", "defect_j", "n_dist", "comm"}
     canon = {a.lower(): a for a in allowed}                 # keys are case-insensitive (N_imp, Z)
     raw = {canon.get(k, k): v for k, v in raw.items()}
+    # defect-detection settings of the builders (passed through builder_kwargs):
+    #   group_cutoff         heteroatoms closer than this (Ang) form one defect (default 3.0;
+    #                        e.g. 1.0 to keep the two B of a 2.84 Ang pair as two defects)
+    #   adatom_group_cutoff  adatoms whose hosts are closer than this form one defect
+    for k in ("group_cutoff", "adatom_group_cutoff"):
+        if k in raw:
+            raw["builder_kwargs"] = dict(raw.get("builder_kwargs") or {}, **{k: float(raw.pop(k))})
     unknown = sorted(set(raw) - allowed)
     renamed = {"vertex": "vertex_projection", "vertices": "vertex_field"}
     if set(unknown) & set(renamed):
