@@ -6,15 +6,25 @@
   plot_setup / plot_vertices   device, electrodes, vertex regions (and their LP support shell),
                                exchange field per atom
   plot_exchange_kernel         Im[p w K(z)] on the contour (where J comes from)
-  plot_orbital_contributions   J by pairs of orbital classes
-  plot_atomic_contributions    map of the per-atom contributions
-  plot_atom_pairs              atom-pair exchange J_ab (exact with vertex='lp')
-  plot_dos                     DOS of the reference (run_exchange(..., dos_energies=...))
+  plot_orbital_contributions   J by pairs of orbital classes or orbital types (bars or matrix)
+  plot_atomic_contributions    map of the per-atom contributions (J_i, J_j or their average)
+  plot_atom_pairs              atom-pair exchange J_ab (exact with vertex_projection='lp')
+  plot_dos                     DOS of the reference (run_exchange(..., dos_energies=...)), device
+                               frame, with the electrode E_F, the contour end mu and the own E_F
+  plot_device_fermi_level      DOS of the reference against the levels of the DFT file(s): where
+                               the contour ends and which levels it fills
   plot_frozen_energy           frozen-potential energy curve E(phi) and its harmonics
   plot_J_vs_distance           J against distance for several runs / references
+  plot_lambda_scan             J(lambda)/lambda^2 of run_exchange(method='lambda_scan'): where the
+                               weak-field (second-order) expansion holds
 All plot functions take an ExchangeRun / ReferenceRuns or a results folder (the geometry plots
-also a Device / DysonSystem), accept ax=... to draw into an existing axes (multi-panel
-figures), title=None/False/str, and return the figure (and axes where noted).
+also a Device / DysonSystem) and title=None/False/str. Return convention: the figure first.
+One-panel plots accept ax=... (draw into an existing axes, multi-panel figures) and return
+(fig, ax), or (fig, data) when they compute something worth keeping (plot_dos: curves,
+plot_orbital_contributions: values, plot_device_fermi_level: curves and levels; plot_atom_pairs:
+(fig, ax, pairs)). Plots with several panels of their own (plot_exchange_kernel,
+plot_atomic_contributions) return fig; plot_vertices returns a list with one figure per
+region, or one figure with combined=True.
 
 Style (8 Dec 2026). Every function draws inside the current style context, without touching
 the global matplotlib settings (set_style(..., apply=True) does that on request):
@@ -22,14 +32,16 @@ the global matplotlib settings (set_style(..., apply=True) does that on request)
               (figure(width='single') 3.5 in, 'onehalf' 5.5 in, 'double' 7.2 in)
   'notebook'  (default) 11 / 10 / 9 pt, titles
   'talk'      20 / 18 / 16 pt
-Open frame (left and bottom spines), outward ticks, frameless legends, colour-blind safe colours
-(Okabe-Ito; region i vermillion, region j blue, electrodes green), signed quantities on a
-diverging map centred on zero with symmetric limits.
+Open frame (left and bottom spines), outward ticks, frameless legends below the plot, colour-blind
+safe colours (Okabe-Ito; region i vermillion, region j blue, electrodes green; spin up vermillion,
+spin down blue), signed quantities on a diverging map centred on zero with symmetric limits,
+atoms as discs in data units with their bonds (also across the cell boundary).
 """
 from __future__ import annotations
 import functools
 import importlib
 import os
+import re
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -48,9 +60,10 @@ from oj_exchange import ExchangeRun, load_results
 __all__ = ['PALETTE', 'REGION_COLORS', 'ELECTRODE_COLOR', 'WIDTH', 'atomic_contributions_table',
            'draw_anchors', 'draw_electrodes', 'draw_regions', 'draw_support', 'figure',
            'optional_import', 'plot_all', 'plot_atom_pairs', 'plot_atomic_contributions',
-           'plot_atoms', 'plot_contour', 'plot_dos', 'plot_exchange_kernel', 'plot_frozen_energy',
-           'plot_J_vs_distance', 'plot_orbital_contributions', 'plot_pz_bands', 'plot_setup',
-           'plot_vertices', 'region_atoms', 'save_figure', 'set_style', 'style_context']
+           'plot_atoms', 'plot_contour', 'plot_device_fermi_level', 'plot_dos',
+           'plot_exchange_kernel', 'plot_frozen_energy', 'plot_J_vs_distance', 'plot_lambda_scan',
+           'plot_orbital_contributions', 'plot_pz_bands', 'plot_setup', 'plot_vertices',
+           'region_atoms', 'save_figure', 'set_style', 'style_context']
 
 
 # ============================================================================
@@ -58,6 +71,8 @@ __all__ = ['PALETTE', 'REGION_COLORS', 'ELECTRODE_COLOR', 'WIDTH', 'atomic_contr
 # ============================================================================
 PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#000000")
 REGION_COLORS = ("#D55E00", "#0072B2")        # vertex region of defect i / defect j
+SPIN_COLORS = {"up": "#D55E00", "0": "#D55E00", "dn": "#0072B2", "down": "#0072B2", "1": "#0072B2",
+               "nm": "0.15"}
 ELECTRODE_COLOR = "#009E73"
 SUPPORT_ALPHA = 0.55                          # LP support shell (dashed rings)
 WIDTH = {"single": 3.5, "onehalf": 5.5, "double": 7.2}   # inches (89 / 140 / 183 mm)
@@ -80,7 +95,7 @@ def _rc() -> dict:
           "xtick.major.size": 3.0, "ytick.major.size": 3.0,
           "xtick.minor.size": 1.8, "ytick.minor.size": 1.8,
           "xtick.major.width": 0.8, "ytick.major.width": 0.8,
-          "axes.linewidth": 0.8, "lines.linewidth": 1.3, "lines.markersize": 4.5,
+          "axes.linewidth": 0.8, "lines.linewidth": 0.8, "lines.markersize": 4.5,
           "legend.frameon": False, "legend.handlelength": 1.6,
           "axes.titlelocation": "left", "axes.titleweight": "normal",
           "axes.prop_cycle": mpl.cycler(color=PALETTE),
@@ -200,14 +215,19 @@ def _symmetric_norm(values, vabs=None) -> TwoSlopeNorm:
     return TwoSlopeNorm(vcenter=0.0, vmin=-lim, vmax=lim)
 
 
-def _colorbar(fig, ax, mappable, label: str, centred: bool = True):
-    cb = fig.colorbar(mappable, ax=ax, fraction=0.035, pad=0.015, aspect=25)
+def _colorbar(fig, ax, mappable, label: str, centred: bool = True,
+              horizontal: bool = False):
+    orientation = "horizontal" if horizontal else "vertical"
+    cb = fig.colorbar(mappable, ax=ax, orientation=orientation, shrink=0.9,
+                      pad=0.06 if horizontal else 0.035, aspect=24)
+    cb.ax.tick_params(length=2.5, pad=2)
     cb.set_label(label)
     cb.outline.set_linewidth(0.6)
     if centred:
         lo, hi = mappable.norm.vmin, mappable.norm.vmax
         cb.set_ticks([lo, lo / 2, 0.0, hi / 2, hi])
-        cb.ax.yaxis.set_major_formatter(mpl.ticker.FormatStrFormatter("%g"))
+        cb.formatter = mpl.ticker.FormatStrFormatter("%g")
+        cb.update_ticks()
     return cb
 
 
@@ -230,8 +250,9 @@ def _dir(run_or_dir) -> Path:
 def _view(src, method=None):
     """Geometry, vertices (on their supports), regions, anchors and electrodes of a source.
 
-    method: for a Device / DysonSystem, the method whose vertices are shown (default: the one
-    it was built for; a DysonSystem follows info['vertices'])."""
+    src: an ExchangeRun, a built Device / DysonSystem, or a builder after build() (its last
+    build is shown). method: for a Device / DysonSystem, the method whose vertices are shown
+    (default: the one it was built for; a DysonSystem follows info['vertices'])."""
     from types import SimpleNamespace
     from oj_device import canonical_method
     if isinstance(src, ExchangeRun):
@@ -243,9 +264,10 @@ def _view(src, method=None):
         if region == "disjoint":
             region += " (" + (cfg.get("region_assign") or
                               ("nearest" if builder == "DFTDevice" else "dominant")) + ")"
-        vertex = ojd.check_vertex(cfg.get("vertex", "full"))
+        vertex = ojd.check_vertex(cfg.get("vertex_projection") or cfg.get("vertex") or "block")
     else:
-        obj = src
+        # a builder (DFTDevice, SuperpositionDyson) after build(): its last build
+        obj = src._last_build() if hasattr(src, "_last_build") else src
         info = getattr(obj, "info", {})
         if obj.__class__.__name__ == "DysonSystem":
             meth = canonical_method(method) if method else "liechtenstein_sup"
@@ -298,6 +320,26 @@ def _bonds(xyz, Z, cut: float = 1.77, hydrogen_cut: float = 1.25):
     d = np.linalg.norm(xyz[pairs[:, 0]] - xyz[pairs[:, 1]], axis=1)
     h = (Z[pairs[:, 0]] == 1) | (Z[pairs[:, 1]] == 1)
     return pairs[~h | (d < hydrogen_cut)]
+
+
+def _bond_segments(geometry, cut: float = 1.77, hydrogen_cut: float = 1.25,
+                   periodic: bool = True) -> np.ndarray:
+    """(n, 2, 2) in-plane segments of the bonds of a geometry. periodic=True adds the bonds that
+    cross the cell boundary along an in-plane lattice vector, drawn from the atom to the image
+    of its partner (a stub at each edge)."""
+    from scipy.spatial import cKDTree
+    xyz, Z = np.asarray(geometry.xyz), np.asarray(geometry.atoms.Z)
+    segs = [xyz[_bonds(xyz, Z, cut, hydrogen_cut)][:, :, :2].reshape(-1, 2, 2)]
+    if periodic:
+        tree = cKDTree(xyz)
+        for a in np.asarray(geometry.cell)[:2]:
+            for shift in (a, -a):
+                for j, near in enumerate(tree.query_ball_point(xyz + shift, cut)):
+                    for i in near:
+                        d = np.linalg.norm(xyz[i] - xyz[j] - shift)
+                        if Z[i] != 1 and Z[j] != 1 or d < hydrogen_cut:
+                            segs.append(np.array([[xyz[i, :2], (xyz[j] + shift)[:2]]]))
+    return np.concatenate(segs, axis=0)
 
 
 CC_BOND = 1.42                  # Ang; atom discs are drawn in data units (scale-free)
@@ -355,44 +397,41 @@ def _limits(ax, xy, window=None, centre=None, pad: float = 1.5):
 
 @_styled
 def plot_atoms(geometry, values=None, ax=None, *, cmap: str = "RdBu_r", vabs=None, norm=None,
-               label: Optional[str] = None, bonds: bool = True, annotate: bool = False,
-               colorbar: bool = True, width="double", window=None, centre=None,
-               atom_frac: float = 0.62, color=None, size=None, **unused):
+               label: Optional[str] = None, bonds: bool = True, periodic_bonds: bool = True,
+               annotate: bool = False, colorbar: bool = True, width="double", window=None,
+               centre=None, atom_frac: float = 1, scale=None,background_color=None):
     """Top view of a geometry: bonds and atoms (discs in data units, element colours), or
     coloured by a per-atom quantity `values` (signed: diverging map centred on zero with
     symmetric limits `vabs`; or any matplotlib `norm`).
 
     geometry : sisl.Geometry (or anything with .geometry)
     values   : (na,) per-atom values (NaN or 0: element colour)
+    periodic_bonds : also the bonds across the cell boundary (stubs at the edges)
     window   : half-width (Ang) around `centre` (array of points); None = whole geometry
-    color, size : old names of `values` and the figure width (inches)
+    scale    : (na,) factor on the disc diameter of the coloured atoms (e.g. by |value|)
     Returns (fig, ax); the coloured collection is ax.oj_values (for a shared colour bar)."""
     g = getattr(geometry, "geometry", geometry)
-    if values is None and color is not None and len(color):
-        values = color
-    if size is not None:
-        width = size
     xyz = np.asarray(g.xyz)
     Z = np.asarray(g.atoms.Z)
     span = _span(xyz, window, centre)
-    fig, ax = _new_ax(ax, width, aspect=min(1.0, max(0.18, span[1] / max(span[0], 1e-9) + 0.12)))
+    fig, ax = _new_ax(ax, width, aspect=min(1.0, max(0.40, span[1] / max(span[0], 1e-9) + 0.12)))
     ax.set_aspect("equal")
     _limits(ax, xyz, window, centre)
     if bonds:
         from matplotlib.collections import LineCollection
-        pairs = _bonds(xyz, Z)
-        if len(pairs):
-            ax.add_collection(LineCollection(xyz[pairs][:, :, :2], colors="0.55",
-                                             linewidths=0.6, zorder=1))
+        segs = _bond_segments(g, periodic=periodic_bonds)
+        if len(segs):
+            ax.add_collection(LineCollection(segs, colors="0.55", linewidths=0.6, zorder=1))
     diam = _diameters(g, np.arange(len(xyz)), atom_frac)
-    face = [ELEMENT_COLORS.get(int(z), "#CCCCCC") for z in Z]
+    face = face = (  background_color  if background_color is not None  else [ELEMENT_COLORS.get(int(z), "#CCCCCC") for z in Z])
     _discs(ax, xyz[:, :2], diam, facecolors=face, edgecolors="0.3", linewidths=0.3, zorder=2)
     ax.oj_values = None
     if values is not None:
         vals = np.asarray(values, dtype=float)
         sel = np.isfinite(vals) & (np.abs(vals) > 0)
         nrm = norm if norm is not None else _symmetric_norm(vals[np.isfinite(vals)], vabs)
-        sc = _discs(ax, xyz[sel, :2], diam[sel], array=vals[sel], cmap=cmap, norm=nrm,
+        d_sel = diam[sel] * (np.asarray(scale, dtype=float)[sel] if scale is not None else 1.0)
+        sc = _discs(ax, xyz[sel, :2], d_sel, array=vals[sel], cmap=cmap, norm=nrm,
                     edgecolors="0.2", linewidths=0.3, zorder=3)
         ax.oj_values = sc
         if colorbar:
@@ -522,7 +561,7 @@ def plot_setup(src, method: Optional[str] = None, ylim=None, show_regions: bool 
 
     src    : ExchangeRun, Device or DysonSystem (also device.plot_setup()).
     window : None (whole device, default) or half-width (Ang) around the anchors.
-    Returns the figure."""
+    Returns (fig, ax)."""
     v = _view(src, method)
     g = v.g
     fig, ax = plot_atoms(g, ax=ax, width=width, window=window, centre=g.xyz[v.anchors, :2])
@@ -546,18 +585,26 @@ def plot_setup(src, method: Optional[str] = None, ylim=None, show_regions: bool 
         _legend_below(ax, handles)
     _title(ax, f"{v.method}: device ({v.builder}), regions {v.region}, "
                f"$d$ = {v.distance:.2f} Å", title)
-    return fig
+    return fig, ax
 
 
-def _vertex_per_atom(H, D, orbs, quantity: str, orbitals=("pz", "s", "dz")):
-    """Per-atom value of a vertex on its orbitals: 'onsite' = sum of the diagonal elements of
+def _vertex_per_atom(H, D, orbs, quantity: str, orbitals=None):
+    """Per-atom value of a vertex on its orbitals: 'diagonal' = sum of the diagonal elements of
     the given orbital types (signed), 'norm' = Frobenius norm of the atom's rows (all bonds,
     so the half bonds of the LP support shell are visible)."""
     orbs = np.asarray(orbs, dtype=int)
-    if quantity == "onsite":
+    if quantity == "diagonal":
+        if orbitals is None:
+            atoms = H.geometry.o2a(orbs)
+            out = np.full(H.geometry.na, np.nan)
+            out[atoms] = 0.0
+            np.add.at(out, atoms, np.asarray(D.diagonal()).ravel().real)
+            return out
+        if isinstance(orbitals, str):
+            orbitals = (orbitals,)
         return sum(ojd.get_Delta_orbital_atoms(H, D, o, orb_host=orbs) for o in orbitals)
     if quantity != "norm":
-        raise ValueError("quantity must be 'onsite' or 'norm'")
+        raise ValueError("quantity must be 'diagonal' or 'norm'")
     C = sparse.coo_matrix(D)
     out = np.zeros(H.geometry.na)
     np.add.at(out, H.geometry.o2a(orbs[C.row]), np.abs(C.data) ** 2)
@@ -568,16 +615,17 @@ def _vertex_per_atom(H, D, orbs, quantity: str, orbitals=("pz", "s", "dz")):
 
 @_styled
 def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: Optional[float] = None,
-                  show_regions: bool = True, region_lw: float = 1.0, both_regions: bool = True,
+                  show_regions: bool = True, region_lw: float = 0.5, both_regions: bool = True,
                   region_style: str = "rings", window: Optional[float] = 25.0,
-                  quantity: str = "onsite", orbitals=("pz", "s", "dz"), combined: bool = False,
+                  quantity: str = "diagonal", orbitals=None, combined: bool = False,
                   show_support: bool = True, title=None, width="double"):
     """Exchange field of the two vertices per atom.
 
     src          : ExchangeRun, Device or DysonSystem (also device.plot_vertices()).
-    quantity     : 'onsite' (default) sum of the diagonal spin splitting of the `orbitals`
+    quantity     : 'diagonal' (default) sum of the diagonal spin splitting of the `orbitals`
                    types (signed, eV; diverging map centred on 0) or 'norm' (norm of each atom's
                    rows of the vertex, all bonds: shows the half bonds of the LP support shell)
+    orbitals     : None sums all vertex orbitals; pass a type or tuple for a filtered diagonal.
     window       : zoom, anchors +/- window Ang (default 25); None = whole device.
     show_regions : regions as rings (i vermillion, j blue), LP support shell dashed;
                    both_regions: both regions on each panel (default) or only its own.
@@ -598,18 +646,18 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: Optional[f
         sx, sy = _span(np.asarray(g.xyz), window, centre)
         w = _width(width)
         h_ax = 0.84 * w * sy / sx                   # equal aspect: panel height from its width
-        fig, axes = plt.subplots(2, 1, figsize=(w, 2 * h_ax + 1.25), constrained_layout=True,
+        fig, axes = plt.subplots(2, 1, figsize=(w, 2 * max(0.75, h_ax) + 1.65), constrained_layout=True,
                                  sharex=True)
     else:
         fig, axes = None, [None, None]
     figs = []
-    label = (r"$\Delta$ on site (eV)" if quantity == "onsite"
+    label = (r"$\Delta$ on site (eV)" if quantity == "diagonal"
              else r"$\|V\|$ per atom (eV)")
-    cmap = "RdBu_r" if quantity == "onsite" else "magma_r"
+    cmap = "coolwarm_r" if quantity == "diagonal" else "magma_r"
     for k in range(2):
-        f, ax = plot_atoms(g, vals[k], ax=axes[k], vabs=lim, cmap=cmap, label=label,
+        f, ax = plot_atoms(g, vals[k], ax=axes[k], vabs=0.1*lim, cmap=cmap, label=label,
                            width=width, window=window, centre=centre, colorbar=not combined,
-                           norm=None if quantity == "onsite" else mpl.colors.Normalize(0, lim))
+                           norm=None if quantity == "diagonal" else mpl.colors.Normalize(0, lim))
         if ylim is not None:
             ax.set_ylim(*ylim)
         handles = draw_electrodes(ax, v)
@@ -633,7 +681,7 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: Optional[f
     if combined:
         sc = axes[0].oj_values or axes[1].oj_values
         if sc is not None:
-            _colorbar(fig, list(axes), sc, label, centred=quantity == "onsite")
+            _colorbar(fig, list(axes), sc, label, centred=quantity == "diagonal")
         return fig
     return figs
 
@@ -641,62 +689,101 @@ def plot_vertices(src, method: Optional[str] = None, ylim=None, vabs: Optional[f
 # ============================================================================
 # Plots from the results folder (any method, also results from the cluster)
 # ============================================================================
-_CLASS_TEX = {"C-pz": r"C $p_z$", "adatom": "adatom", "H": "adatom", "d": "$d$", "other": "other"}
-
-
-def _orbital_classes(geo, side):
-    """Masks of the orbitals of the orbital-resolved arrays: carbon pz, adatom (any species),
-    d (only nonempty classes). The adatoms are the saved adatom_atoms (else the H atoms)."""
-    names = geo[f"orbital_names_{side}"]
-    atoms = geo[f"atoms_{side}"]
-    Z = geo["Z"][atoms]
-    ad = geo["adatom_atoms"] if "adatom_atoms" in geo.files else []
+def _orbital_labels(geo, side, by: str, group_shells: bool = True):
+    """Label of every orbital of the orbital-resolved arrays of one side.
+    by='class': C pz / adatom / d (the adatoms are the saved adatom_atoms, else the H atoms);
+    by='orbital': element and orbital type ('C-pz', 'C-dxz', 'H-s', ...; group_shells drops the
+    principal quantum number, the zeta and the polarization mark, so 2pzZ1 and 2pzZ2 are one 'pz')."""
+    names = np.asarray(geo[f"orbital_names_{side}"]).astype(str)
+    atoms = np.asarray(geo[f"atoms_{side}"], dtype=int)
+    Z = np.asarray(geo["Z"])[atoms]
+    if by == "orbital":
+        table = sisl.PeriodicTable()
+        sym = {int(z): table.Z_label(int(z)) for z in np.unique(Z) if 1 <= z <= 118}
+        clean = [re.sub(r"Z\d+P?$", "", re.sub(r"^\d+", "", n)) if group_shells else n for n in names]
+        return np.array([f"{sym.get(int(z), f'Z{int(z)}')}-{c}" for z, c in zip(Z, clean)])
+    if by != "class":
+        raise ValueError("by must be 'class' or 'orbital'")
+    ad = geo["adatom_atoms"] if "adatom_atoms" in geo else []
     h = (Z == 1) | np.isin(atoms, np.asarray(ad, dtype=int))
-    classes = {"C-pz": np.array(["pz" in n for n in names]) & ~h,
-               "adatom": h,
-               "d": np.array(["d" in n for n in names]) & ~h}
-    return {k: v for k, v in classes.items() if v.any()}
+    lab = np.where(h, "adatom", np.where(np.char.find(names, "d") >= 0, "d",
+                                         np.where((Z == 6) & (np.char.find(names, "pz") >= 0), "C-pz", "other")))
+    return lab
+
+
+_CLASS_TEX = {"C-pz": r"C $p_z$", "adatom": "adatom", "d": "$d$", "other": "other"}
 
 
 @_styled
-def plot_orbital_contributions(run_or_dir, ax=None, title=None, width=None, sort: bool = True):
-    """J from pairs of orbital classes (region i class - region j class), horizontal bars;
-    the total J as a dashed line. With vertex='lp' the classes are on the regions (exchange of
-    the orbital LP vertices). Returns {pair: J (meV)}."""
+def plot_orbital_contributions(run_or_dir, by: str = "orbital", style: str = "bar",
+                               top: Optional[int] = None, group_shells: bool = True,
+                               color=None, ax=None, title=None, width=None):
+    """J from pairs of orbital groups (region i group - region j group).
+
+    by    : 'orbital' (element and orbital type: C-pz, C-dxz, H-s, ...) or 'class' (C pz, adatom, d) or 
+    style : 'bar' (horizontal bars, largest |J| on top, the total J dashed; `top` largest pairs)
+            or 'heatmap' (matrix of the groups, rows i, columns j, diverging colours)
+    color : one colour for all bars (default: vermillion J > 0, blue J < 0)
+    With vertex_projection='lp' the groups are on the regions (exchange of the orbital LP vertices), so
+    every split sums to J. Returns (fig, {'group_i - group_j': J (meV)})."""
     res, geo, cfg = load_results(_dir(run_or_dir))
-    J_orb = res["J_orb_meV"]
-    ci, cj = _orbital_classes(geo, "i"), _orbital_classes(geo, "j")
-    labels, values = [], []
-    for a, mi in ci.items():
-        for b, mj in cj.items():
-            labels.append(f"{_CLASS_TEX[a]} – {_CLASS_TEX[b]}")
-            values.append(float(J_orb[np.ix_(mi, mj)].sum()))
-    out = dict(zip([f"{a}-{b}" for a in ci for b in cj], values))
+    if "J_orb_meV" not in res.files:
+        raise ValueError("no orbital-resolved arrays: run with orbital_resolved=True")
+    J_orb = np.asarray(res["J_orb_meV"])
+    li = _orbital_labels(geo, "i", by, group_shells)
+    lj = _orbital_labels(geo, "j", by, group_shells)
+    gi, gj = list(dict.fromkeys(li)), list(dict.fromkeys(lj))
+    M = np.array([[J_orb[np.ix_(li == a, lj == b)].sum() for b in gj] for a in gi])
+    tex = (lambda s: _CLASS_TEX.get(s, s)) if by == "class" else (lambda s: s)
+    out = {f"{a} - {b}": float(M[r, c]) for r, a in enumerate(gi) for c, b in enumerate(gj)}
     J_total = float(res["J_meV"])
-    order = np.argsort(np.abs(values)) if sort else np.arange(len(values))[::-1]
-    fig, ax = _new_ax(ax, width, aspect=0.25 + 0.09 * len(values))
-    y = np.arange(len(values))
-    vals = np.asarray(values)[order]
-    cols = [PALETTE[1] if x > 0 else PALETTE[0] for x in vals]
-    ax.barh(y, vals, color=cols, height=0.6, zorder=2)
-    ax.set_yticks(y, [labels[i] for i in order])
-    ax.axvline(0, color="0.2", lw=0.8, zorder=1)
-    ax.axvline(J_total, color="0.2", ls="--", lw=1.0, zorder=3,
-               label=f"total $J$ = {J_total:.4g} meV")
-    ax.set_xlabel("$J$ contribution (meV)")
-    ax.margins(x=0.08, y=0.08)
-    ax.legend(loc="upper left", bbox_to_anchor=(0.0, 1.02), borderaxespad=0.0)
-    _title(ax, f"{str(res['method'])}: J by orbital classes (i – j)", title)
-    return out
+    if style == "heatmap":
+        fig, ax = _new_ax(ax, width, height=max(2.6, 1.4 + 0.75 * _width(width) * min(len(gi) / len(gj), 2.0)))
+        im = ax.imshow(M, cmap="RdBu_r", norm=_symmetric_norm(M), aspect="equal",
+                       interpolation="nearest")
+        ax.set_xticks(range(len(gj)), [tex(b) for b in gj], rotation=45, ha="right")
+        ax.set_yticks(range(len(gi)), [tex(a) for a in gi])
+        ax.set_xlabel("region $j$")
+        ax.set_ylabel("region $i$")
+        ax.spines[:].set_visible(False)
+        _colorbar(fig, ax, im, "$J$ contribution (meV)")
+    elif style == "bar":
+        keys = sorted(out, key=lambda k: abs(out[k]))[-top:] if top else sorted(out, key=lambda k: abs(out[k]))
+        vals = np.array([out[k] for k in keys])
+        fig, ax = _new_ax(ax, width, height=1.65 + max(0.22, mpl.rcParams["font.size"] / 48) * len(vals))
+        y = np.arange(len(vals))
+        cols = color if color is not None else [PALETTE[1] if x > 0 else PALETTE[0] for x in vals]
+        ax.barh(y, vals, color=cols, height=0.6, zorder=2)
+        ax.set_yticks(y, [" – ".join(tex(s) for s in k.split(" - ")) for k in keys])
+        ax.axvline(0, color="0.2", lw=0.8, zorder=1)
+        ax.axvline(J_total, color="0.2", ls="--", lw=1.0, zorder=3,
+                   label=f"total $J$ = {J_total:.4g} meV")
+        ax.set_xlabel("$J$ contribution (meV)")
+        ax.margins(x=0.08, y=0.08)
+        ax.legend(loc="upper left", bbox_to_anchor=(0.0, 1.02), borderaxespad=0.0)
+    else:
+        raise ValueError("style must be 'bar' or 'heatmap'")
+    _title(ax, f"{str(res['method'])}: J by orbital {'classes' if by == 'class' else 'types'} "
+               f"(i – j; sum {M.sum():.4g} meV)", title)
+    return fig, out
+
 
 
 @_styled
-def plot_exchange_kernel(run_or_dir, title=None, width=None, x: str = "index"):
+def plot_exchange_kernel(run_or_dir, title=None, width=None, x: str = "index",
+                         by: str = "orbital", group_shells: bool = True):
     """Where J comes from: the weighted kernel Im[p w K(z)] of every contour point (top: total
-    and its running sum, which ends at J; middle: pairs of orbital classes) and the contour in
-    the complex plane (bottom; the points carry the same colours as their index).
+    and its running sum, which ends at J; middle: pairs of orbital classes or orbital types)
+    and the contour in the complex plane (bottom; the points carry the same colours as their index).
+
+    by: 'class' (C pz, adatom, d, other) or 'orbital' (element and orbital type, e.g. C-pz,
+        C-dxz, H-s), matching plot_orbital_contributions. For 'orbital', the run must contain
+        weighted_orbital_kernel.npy. group_shells merges principal quantum numbers, zeta and
+        polarization labels, as in plot_orbital_contributions.
     x: 'index' (default: contour point number, the points crowd near E_F) or 're' (Re z).
     Returns the figure."""
+    if by not in ("class", "orbital"):
+        raise ValueError("by must be 'class' or 'orbital'")
     d = _dir(run_or_dir)
     res, geo, cfg = load_results(d)
     z = res["energies"]
@@ -717,7 +804,7 @@ def plot_exchange_kernel(run_or_dir, title=None, width=None, x: str = "index"):
     ax0.legend(loc="upper left")
     plt.setp(ax0.get_xticklabels(), visible=False)
     korb = d / "weighted_orbital_kernel.npy"
-    if "weighted_class_kernel_kE" in res.files:
+    if by == "class" and "weighted_class_kernel_kE" in res.files:
         Kc = res["weighted_class_kernel_kE"][0]
         names_i, names_j = res["class_names_i"], res["class_names_j"]
         for a_, na in enumerate(names_i):
@@ -728,27 +815,36 @@ def plot_exchange_kernel(run_or_dir, title=None, width=None, x: str = "index"):
         ax1.legend(loc="upper left", ncol=2)
     elif korb.is_file():
         K_orb = np.load(korb, mmap_mode="r")[0]
-        ci, cj = _orbital_classes(geo, "i"), _orbital_classes(geo, "j")
-        for a_, mi in ci.items():
-            for b_, mj in cj.items():
+        li = _orbital_labels(geo, "i", by, group_shells)
+        lj = _orbital_labels(geo, "j", by, group_shells)
+        for a_ in dict.fromkeys(li):
+            for b_ in dict.fromkeys(lj):
+                mi, mj = li == a_, lj == b_
                 Kab = np.asarray(K_orb[:, mi][:, :, mj]).sum(axis=(1, 2))
                 if np.abs(Kab).max() > 0:
+                    tex = _CLASS_TEX.get(a_, a_) if by == "class" else a_
+                    tex_b = _CLASS_TEX.get(b_, b_) if by == "class" else b_
                     ax1.plot(xv, 1000 * Kab.imag, "o-", ms=1.8, lw=0.7,
-                             label=f"{_CLASS_TEX[a_]} – {_CLASS_TEX[b_]}")
+                             label=f"{tex} – {tex_b}")
         ax1.legend(loc="upper left", ncol=2)
+    elif by == "orbital":
+        raise ValueError("orbital-resolved kernel unavailable: this run needs weighted_orbital_kernel.npy")
+    else:
+        raise ValueError("no class- or orbital-resolved kernel data available for this run")
     ax1.axhline(0, color="0.6", lw=0.6)
-    ax1.set_ylabel("meV (class pairs)")
+    ax1.set_ylabel("meV (class pairs)" if by == "class" else "meV (orbital pairs)")
     ax1.set_xlabel("contour point" if x == "index" else "Re $z$ (eV)")
     ax2.plot(z.real, z.imag, "-", lw=0.6, color="0.6", zorder=1)
     sc = ax2.scatter(z.real, z.imag, c=idx, cmap="viridis", s=8, zorder=2)
     top = int(np.argmax(np.abs(K.imag)))
     ax2.scatter([z.real[top]], [z.imag[top]], s=40, facecolors="none", edgecolors=PALETTE[1],
                 linewidths=1.2, zorder=3, label="largest |Im $pwK$|")
-    cb = fig.colorbar(sc, ax=ax2, fraction=0.05, pad=0.01, aspect=12)
-    cb.set_label("contour point")
+    cb = _colorbar(fig, ax2, sc, "contour point", centred=False, horizontal=True)
+    cb.locator = mpl.ticker.MaxNLocator(nbins=5, integer=True)
+    cb.update_ticks()
     ax2.set_xlabel("Re $z$ (eV)")
     ax2.set_ylabel("Im $z$ (eV)")
-    ax2.legend(loc="center")
+    ax2.legend(loc="best")
     _title(ax0, f"{str(res['method'])}: kernel along the contour", title)
     return fig
 
@@ -781,55 +877,86 @@ def atomic_contributions_table(run_or_dir, top: Optional[int] = None) -> None:
 
 
 @_styled
-def plot_atomic_contributions(run_or_dir, label_top: int = 2, cmap: str = "RdBu_r",
-                              window: Optional[float] = None, title=None, width="double",
-                              side_view: bool = True):
-    """Map of the per-atom contributions J_a = (J_i + J_j)/2 (J_i: atom of region i with all of
-    region j), diverging colours centred on zero; the `label_top` largest are labelled. With
-    vertex='lp' these are sums of the atom-pair exchanges of the atomic LP vertices.
+def plot_atomic_contributions(run_or_dir, component: str = "average", label_top: int = 2,
+                              cmap: str = "RdBu_r", vabs: Optional[float] = None,
+                              size_scale: float = 0.0, window: Optional[float] = None,
+                              xlim=None, ylim=None, side_view: bool = True, anchors: bool = True,
+                              title=None, width="double"):
+    """Map of the per-atom contributions, diverging colours centred on zero.
+
+    component  : 'average' (default) J_a = (J_i + J_j)/2, 'i' (J_i: atom of region i with all of
+                 region j) or 'j'. With vertex_projection='lp' these are sums of the atom-pair exchanges of
+                 the atomic LP vertices.
+    label_top  : the largest |J| are labelled; vabs: colour limit (meV)
+    size_scale : discs enlarged by 1 + size_scale |J|/max|J| (0: all the same size)
+    window     : half-width (Ang) around the anchors; xlim / ylim override the limits
+    side_view  : add the x-z view below; anchors: dashed circles on the anchors
     Returns the figure."""
     res, geo, cfg = load_results(_dir(run_or_dir))
     Ji, Jj, Ja, selected = _atomic(res, geo)
-    xyz = geo["xyz"]
+    comp = {"average": (Ja, "$J_a = (J_i + J_j)/2$"), "i": (Ji, "$J_i$"), "j": (Jj, "$J_j$")}
+    if component not in comp:
+        raise ValueError("component must be 'average', 'i' or 'j'")
+    J_atom, sym = comp[component]
+    xyz = np.asarray(geo["xyz"])
     g = sisl.Geometry(xyz, atoms=[sisl.Atom(int(z)) for z in geo["Z"]], lattice=geo["cell"])
     vals = np.full(len(xyz), np.nan)
-    vals[selected] = Ja[selected]
+    vals[selected] = J_atom[selected]
+    lim = float(vabs) if vabs is not None else _nice(float(np.nanmax(np.abs(vals))) if selected.size else 1.0)
+    scale = 1.0 + size_scale * np.clip(np.nan_to_num(np.abs(vals)) / lim, 0, 1)
     w = _width(width)
     centre = xyz[geo["defect_atoms"], :2]
     if side_view:
         sx, sy = _span(xyz, window, centre)
         h_top = 0.84 * w * sy / sx
-        fig, (ax, ax2) = plt.subplots(2, 1, figsize=(w, h_top + 0.32 * h_top + 1.0), sharex=True,
+        fig, (ax, ax2) = plt.subplots(2, 1, figsize=(w, h_top + 0.32 * h_top + 1.65), sharex=True,
                                       constrained_layout=True,
                                       gridspec_kw=dict(height_ratios=(1.0, 0.32)))
     else:
         fig, ax = _new_ax(None, width, aspect=0.4)
-    plot_atoms(g, vals, ax=ax, cmap=cmap, label="$J_a$ (meV)", window=window, centre=centre)
-    adatoms = geo["adatom_atoms"] if "adatom_atoms" in geo.files else []
-    top = selected[np.argsort(np.abs(Ja[selected]))[::-1][:label_top]]
-    for a in top:
-        ax.annotate(f"{Ja[a]:.2g}", xyz[a, :2], fontsize=mpl.rcParams["xtick.labelsize"],
-                    xytext=(0, 9), textcoords="offset points", ha="center", zorder=10,
-                    bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.85))
-    _title(ax, f"{str(res['method'])}: atomic contributions, $J$ = {float(res['J_meV']):.4f} meV",
-           title)
+    plot_atoms(g, vals, ax=ax, cmap=cmap, vabs=lim, label=f"{sym} (meV)", window=window,
+               centre=centre, scale=scale, background_color="white")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    if anchors:
+        for k, a in enumerate(np.asarray(geo["defect_atoms"], dtype=int)):
+            _discs(ax, xyz[[a], :2], 3.4, facecolors="none", edgecolors=REGION_COLORS[k % 2],
+                   linewidths=1.2, linestyles=(0, (3, 2)), zorder=7)
+    top = selected[np.argsort(np.abs(J_atom[selected]))[::-1][:label_top]]
+    #for a in top:
+    #    ax.annotate(f"{J_atom[a]:.2g}", xyz[a, :2], fontsize=mpl.rcParams["xtick.labelsize"],
+    #                xytext=(0, 9), textcoords="offset points", ha="center", zorder=10,
+    #                bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.85))
+    _title(ax, f"{str(res['method'])}: atomic contributions {sym}, "
+               f"$J$ = {float(res['J_meV']):.4f} meV", title)
     if side_view:
         ax.set_xlabel("")
         x0, x1 = ax.get_xlim()
-        norm = _symmetric_norm(Ja[selected])
-        ax2.scatter(xyz[:, 0], xyz[:, 2], s=6, c="0.75", zorder=1)
-        ax2.scatter(xyz[selected, 0], xyz[selected, 2], c=Ja[selected], cmap=cmap, norm=norm,
-                    s=12, edgecolors="0.2", linewidths=0.2, zorder=2)
+        norm = _symmetric_norm(J_atom[selected], lim)
+        from matplotlib.collections import LineCollection
+        pairs = _bonds(xyz, np.asarray(geo["Z"], dtype=int))
+        if len(pairs):
+            side_bonds = xyz[pairs][:, :, [0, 2]]
+            ax2.add_collection(LineCollection(side_bonds, colors="0.55", linewidths=0.5,
+                                              zorder=1))
+        ax2.scatter(xyz[:, 0], xyz[:, 2], s=6, c='white',edgecolors='k',linewidths=0.2,  zorder=1)
+        ax2.scatter(xyz[selected, 0], xyz[selected, 2], c=J_atom[selected], cmap=cmap, norm=norm,
+                    s=12 * scale[selected] ** 2, edgecolors="0.2", linewidths=0.2, zorder=2)
+        adatoms = geo["adatom_atoms"] if "adatom_atoms" in geo else []
         if len(adatoms):
             ax2.scatter(xyz[adatoms, 0], xyz[adatoms, 2], s=18, facecolors="white",
-                        edgecolors="0.1", linewidths=0.6, zorder=3, label="adatoms")
-            ax2.legend(loc="upper right")
+                        edgecolors="k", linewidths=1, zorder=3)
+            #ax2.legend(loc="upper right")
         ax2.set_xlim(x0, x1)
         zz = xyz[(xyz[:, 0] >= x0) & (xyz[:, 0] <= x1), 2]
-        ax2.set_ylim(zz.min() - 0.6, zz.max() + 0.6)
+        ax2.set_ylim(zz.min() - 0.5, zz.max() + 2.5)
         ax2.set_xlabel("$x$ (Å)")
         ax2.set_ylabel("$z$ (Å)")
     return fig
+
+
 
 
 @_styled
@@ -837,7 +964,7 @@ def plot_atom_pairs(src, top: int = 30, ax=None, cmap: str = "RdBu_r", title=Non
                     width="single", annotate: Optional[bool] = None):
     """Atom-pair exchange J_ab (meV) between the `top` atoms of region i and of region j with
     the largest |sum_b J_ab| / |sum_a J_ab| (rows i, columns j; diverging colours centred on
-    zero). With vertex='lp' these are the exchanges of the atomic LP vertices and the full
+    zero). With vertex_projection='lp' these are the exchanges of the atomic LP vertices and the full
     matrix sums to J exactly (oj_exchange.atom_pair_J). Returns (fig, ax, (atoms_i, atoms_j, J_ab))."""
     from oj_exchange import atom_pair_J
     ai, aj, J = atom_pair_J(src)
@@ -845,7 +972,7 @@ def plot_atom_pairs(src, top: int = 30, ax=None, cmap: str = "RdBu_r", title=Non
     rj = np.argsort(np.abs(J.sum(axis=0)))[::-1][:top]
     M = J[np.ix_(ri, rj)]
     fig, ax = _new_ax(ax, width, aspect=1.0)
-    im = ax.imshow(M, cmap=cmap, norm=_symmetric_norm(M), aspect="auto", interpolation="nearest")
+    im = ax.imshow(M, cmap=cmap, norm=_symmetric_norm(M), aspect="equal", interpolation="nearest")
     ax.set_xticks(range(len(rj)), [str(a) for a in aj[rj]], rotation=90)
     ax.set_yticks(range(len(ri)), [str(a) for a in ai[ri]])
     ax.set_xlabel("atom $b$ of region $j$")
@@ -863,18 +990,71 @@ def plot_atom_pairs(src, top: int = 30, ax=None, cmap: str = "RdBu_r", title=Non
 # ============================================================================
 # DOS, frozen energy, J against distance, contour, bands
 # ============================================================================
+# Energies of every DOS plot are in the DEVICE frame: the electrode Fermi level is 0, the contour
+# ends at mu (run_exchange(mu='auto'): the own Fermi level mu_f of the DFT file(s) for gapped
+# electrodes, 0 for metallic electrodes or a TranSiesta file).
+FERMI_STYLE = dict(electrode=dict(color="0.25", ls="-", lw=0.7),
+                   mu=dict(color=PALETTE[2], ls="--", lw=1.1),
+                   own=dict(color=PALETTE[3], ls=":", lw=1.1))
+BAND_COLOR = "0.9"
+SOURCE_TEXT = {"file": "own $E_F$ of the file", "electrode": "electrode $E_F$",
+               "electrode (metallic)": "electrode $E_F$, metallic leads",
+               "electrode (no file data)": "electrode $E_F$, no Fermi data",
+               "transiesta": "TranSiesta, 0 V", "manual": "given", "given": "given",
+               "periodic": "own $E_F$ of the cell"}
+
+
+def _chemical_potential(src) -> dict:
+    """Chemical-potential record of a run (run_config.json 'chemical_potential'), or {}."""
+    if isinstance(src, ExchangeRun):
+        return dict(src.config.get("chemical_potential") or {})
+    try:
+        cfg = load_results(_dir(src))[2] or {}
+    except Exception:
+        cfg = {}
+    return dict(cfg.get("chemical_potential") or {})
+
+
+def _fermi_lines(ax, cp: dict, vertical: bool = True, labels: bool = True):
+    """Electrode E_F (0), contour end mu, own E_F of the file(s) and the electrode bands."""
+    line = ax.axvline if vertical else ax.axhline
+    span = ax.axvspan if vertical else ax.axhspan
+    el = cp.get("electrode") or {}
+    if el and not el.get("metallic", True):
+        lo, hi = ax.get_xlim() if vertical else ax.get_ylim()
+        first = labels
+        if el.get("vbm") is not None and el["vbm"] > lo:
+            span(lo, el["vbm"], color=BAND_COLOR, lw=0, zorder=0,
+                 label="electrode bands" if first else None)
+            first = False
+        if el.get("cbm") is not None and el["cbm"] < hi:
+            span(el["cbm"], hi, color=BAND_COLOR, lw=0, zorder=0,
+                 label="electrode bands" if first else None)
+    line(0.0, **FERMI_STYLE["electrode"], label="electrode $E_F$ (0)" if labels else None)
+    mu, mu_f = cp.get("mu"), cp.get("mu_f")
+    if mu_f is not None and (mu is None or abs(mu_f - mu) > 1e-6):
+        line(mu_f, **FERMI_STYLE["own"], label=r"own $E_F$ of the file(s), $\mu_f$" if labels else None)
+    if mu is not None:
+        src = SOURCE_TEXT.get(cp.get("source", ""), cp.get("source", ""))
+        line(mu, **FERMI_STYLE["mu"], zorder=5,
+             label=rf"contour end $\mu$ = {mu:+.3f} eV ({src})" if labels else None)
+
+
 @_styled
-def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region", ax=None,
-             title=None, width=None):
+def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region", fermi: bool = True,
+             ax=None, title=None, width=None):
     """DOS of the reference of the method, with a comparison where it exists.
 
     rkky                         pristine host on the defect region R
-    rkky_sup, liechtenstein_sup  defect region R, compared with the pristine host on R
-    liechtenstein                FM device, spin up and down
+    liechtenstein_sup            defect region R, compared with the pristine host on R (dashed)
+    liechtenstein                device (FM or AFM file), spin up and down
     Without `energies`, the curves computed by run_exchange(dos_energies=...) are plotted (from
     the run, or from results_name/dos.npz for a results folder); otherwise they are computed
-    here (serially). orbitals: device builders, 'region' (defect regions, default), None (total
-    device DOS) or device orbital indices. Returns (fig, curves)."""
+    here (serially). orbitals: DFT device, 'region' (defect regions, default), None (total
+    device DOS) or device orbital indices. Energies in the device frame (electrode E_F = 0);
+    fermi=True marks the electrode E_F, the contour end mu and the own Fermi level of the DFT
+    file(s) and shades the electrode bands (gapped electrodes). Spin up vermillion, down blue.
+    Returns (fig, curves)."""
     from oj_device import dos_curves, load_dos
     is_run = isinstance(run_or_dir, ExchangeRun)
     d = _dir(run_or_dir)
@@ -885,31 +1065,126 @@ def plot_dos(run_or_dir, energies=None, eta: float = 1e-2, orbitals="region", ax
         if not is_run:
             raise ValueError(f"{d} has no dos.npz: run run_exchange(..., dos_energies=...) "
                              "or pass the ExchangeRun and energies")
-        E = np.linspace(-1, 1, 100) if energies is None else np.asarray(energies)
+        E = np.linspace(-1, 1, 201) if energies is None else np.asarray(energies)
         import oj_exchange as oje
         curves = dos_curves(run_or_dir.obj, oje.FROZEN_METHODS.get(run_or_dir.method, run_or_dir.method),
                             run_or_dir.config["builder"], E, eta=eta, orbitals=orbitals)
-    meta = curves.pop("_meta", None) if isinstance(curves, dict) else None
+    curves = dict(curves)
+    meta = curves.pop("_meta", None)
     method = run_or_dir.method if is_run else (meta or {}).get("method", "")
     builder = run_or_dir.config["builder"] if is_run else ""
     E = next(iter(curves.values()))["energies"]
     fig, ax = _new_ax(ax, width, aspect=0.75)
-    styles = {"up": "-", "down": "--"}
+    ax.set_xlim(np.min(E), np.max(E))
     for n_c, (label, c) in enumerate(curves.items()):
-        col = PALETTE[n_c % len(PALETTE)] if n_c else "0.15"
+        many = len(c["spins"]) > 1
         for k, sp in enumerate(c["spins"]):
-            ax.plot(E, c["dos"][k], ls=styles.get(str(sp), "-"), color=col if n_c else
-                    PALETTE[k % len(PALETTE)], lw=1.1,
-                    label=f"{label} ({sp})" if len(c["spins"]) > 1 else label)
-    ax.axvline(0.0, color="0.6", lw=0.6, ls=":")
-    ax.set_xlabel(r"$E - E_F$ (eV)")
+            col = SPIN_COLORS.get(str(sp), "0.15") if many else ("0.15" if n_c == 0 else "0.5")
+            ax.plot(E, np.atleast_2d(c["dos"])[k], color=col, lw=1.1, ls="-" if n_c == 0 else "--",
+                    label=f"{label} ({sp})" if many else label)
+    if fermi:
+        _fermi_lines(ax, _chemical_potential(run_or_dir))
+    ax.set_xlabel("$E$ (eV; electrode $E_F$ = 0)")
     region = builder == "SuperpositionDyson" or (meta or {}).get("orbitals", orbitals) == "region"
     ax.set_ylabel("DOS (states/eV" + (", defect region)" if region else ")"))
     ax.set_ylim(0, None)
-    ax.set_xlim(np.min(E), np.max(E))
-    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.01), ncol=2, borderaxespad=0.0)
-    _title(ax, f"{method}: DOS", title)
+    _legend_below(ax, ax.get_legend_handles_labels()[0], ncol=2)
+    _title(ax, f"{method}: DOS of the reference", title)
     return fig, curves
+
+
+def _builder_name(obj) -> str:
+    return "SuperpositionDyson" if type(obj).__name__ == "DysonSystem" else "DFTDevice"
+
+
+@_styled
+def plot_device_fermi_level(src, method: Optional[str] = None, energies=None, eta: float = 5e-3,
+                            orbitals="region", window: float = 1.0, mu=None, ax=None,
+                            verbose: bool = True, title=None, width=None):
+    """DOS of the reference with the Fermi levels that decide the contour end.
+
+    src     : ExchangeRun, or a built Device (DFTDevice) or DysonSystem (SuperpositionDyson)
+              of this version (it stores the Fermi data of its files).
+    method  : method of the reference (default: the run's, or the build's).
+    energies: device-frame energies of the DOS (default: the electrode gap +- 0.2 eV, at most
+              +-window around the Fermi levels).
+    mu      : contour end (eV); default the run's, else reference_chemical_potential(mu='auto')
+              without the count.
+    Draws the DOS of the reference per spin (x) against E (y, device frame), the electrode bands
+    (grey), the electrode E_F (0), the own Fermi level of the DFT file(s) (mu_f) and the contour
+    end, and the Gamma levels of the DFT file(s) (ticks at the left, up vermillion / down blue,
+    shifted to the device frame). The window between mu_f and the contour end is shaded: levels
+    there are filled by the contour although empty in the DFT state (or the reverse).
+    Returns (fig, dict(curves, levels, mu, report))."""
+    import oj_exchange as oje
+    if isinstance(src, ExchangeRun):
+        obj = src.obj
+        method = method or src.method
+        cp = _chemical_potential(src)
+        if mu is None:
+            mu = cp.get("mu")
+    else:
+        obj, cp = (src._last_build() if hasattr(src, "_last_build") else src), {}
+        method = method or (getattr(obj, "info", {}) or {}).get("built_method") or \
+            ("liechtenstein_sup" if type(obj).__name__ == "DysonSystem" else "liechtenstein")
+    method = oje.FROZEN_METHODS.get(method, method)
+    rep = None
+    if not cp:
+        rep = ojd.reference_chemical_potential(obj, method, mu="auto", in_gap_check="off",
+                                               verbose=False)
+        cp = rep.as_dict()
+        if mu is None:
+            mu = rep.mu
+        elif abs(float(mu) - rep.mu) > 1e-9:
+            cp["source"] = ("electrode" if abs(float(mu)) < 1e-12 else
+                            "file" if cp.get("mu_f") is not None and abs(float(mu) - cp["mu_f"]) < 1e-9
+                            else "given")
+    cp["mu"] = float(mu)
+    el = cp.get("electrode") or {}
+    mu_f = cp.get("mu_f")
+    marks = [0.0, float(mu)] + ([mu_f] if mu_f is not None else [])
+    if energies is None:
+        lo = max(min(marks) - window, (el.get("vbm") or min(marks) - 0.2) - 0.2)
+        hi = min(max(marks) + window, (el.get("cbm") or max(marks) + 0.2) + 0.2)
+        energies = np.linspace(lo, hi, 401)
+    E = np.asarray(energies, dtype=float)
+    curves = ojd.dos_curves(obj, method, _builder_name(obj), E, eta=eta, orbitals=orbitals)
+    c = curves[method]
+    dos = np.atleast_2d(c["dos"])
+    levels = ojd.fermi_levels(obj, window=max(window, float(np.ptp(E))))
+    fig, ax = _new_ax(ax, width if width is not None else 3.6, aspect=1.35)
+    ax.set_ylim(E.min(), E.max())
+    xmax = float(np.nanmax(dos)) * 1.05 if np.size(dos) else 1.0
+    lo_w, hi_w = sorted((mu_f if mu_f is not None else float(mu), float(mu)))
+    for k, sp in enumerate(c["spins"]):
+        col = SPIN_COLORS.get(str(sp), "0.15")
+        ax.plot(dos[k], E, color=col, lw=1.0, label=f"reference ({sp})")
+        sel = (E >= lo_w) & (E <= hi_w)
+        if sel.sum() > 1:
+            ax.fill_betweenx(E[sel], 0, dos[k][sel], color=col, alpha=0.25, lw=0)
+    nfile = max(len(levels), 1)                      # DFT levels (Gamma) of the file(s)
+    for n, (label, lv) in enumerate(levels.items()):
+        for s, name in enumerate(("up", "dn")):
+            e = lv[name]
+            e = e[(e > E.min()) & (e < E.max())]
+            x0 = -0.15 * xmax + (n * 2 + s + 0.5) * 0.14 * xmax / (2 * nfile)
+            ax.plot(np.full(e.size, x0), e, "_", ms=7, mew=1.4, color=SPIN_COLORS[name],
+                    label=f"DFT levels ({name}, Gamma)" if n == 0 else None)
+    ax.axvline(0, color="0.6", lw=0.5)
+    ax.set_xlim(-0.16 * xmax, xmax)
+    _fermi_lines(ax, cp, vertical=False)
+    if abs(hi_w - lo_w) > 1e-6:
+        ax.axhspan(lo_w, hi_w, xmin=0, xmax=0.135, color=PALETTE[2], alpha=0.12, lw=0)
+    ax.set_xticks([t for t in ax.get_xticks() if 0 <= t <= xmax])
+    ax.set_xlim(-0.16 * xmax, xmax)
+    ax.set_xlabel("DOS (states/eV" + (", defect regions)" if orbitals == "region" else ")"))
+    ax.set_ylabel("$E$ (eV; electrode $E_F$ = 0)")
+    _legend_below(ax, ax.get_legend_handles_labels()[0], ncol=1)
+    _title(ax, f"{method}: Fermi levels", title)
+    if verbose:
+        ojd.check_device_fermi_level(obj, mu=float(mu), window=window, verbose=True)
+    return fig, dict(curves=curves, levels=levels, mu=float(mu), report=rep or cp)
+
 
 
 def _frozen(src):
@@ -1018,15 +1293,14 @@ def plot_J_vs_distance(runs, ax=None, absolute: bool = True, label: Optional[str
 
 @_styled
 def plot_contour(E_list, eta_list, W_real, W_imag, main_folder_local=None, ax=None, width=None,
-                 title=None):
+                 title=None, cmap: str = "viridis"):
     """Complex energy contour coloured by Im w (diverging, centred on 0), marker area by Re w.
     Returns (fig, ax); with main_folder_local saves plots/CC.pdf there."""
     fig, ax = _new_ax(ax, width, aspect=0.6)
     W_real = np.asarray(W_real)
-    s = 6 + 40 * np.abs(W_real) / max(np.abs(W_real).max(), 1e-300)
+    s = 10 + 40 * np.abs(W_real) / max(np.abs(W_real).max(), 1e-300)
     ax.plot(E_list, eta_list, color="0.5", lw=0.6, zorder=1)
-    sc = ax.scatter(E_list, eta_list, c=W_imag, s=s, cmap="RdBu_r", norm=_symmetric_norm(W_imag),
-                    edgecolors="0.2", linewidths=0.2, zorder=2)
+    sc = ax.scatter(E_list, eta_list, c=W_imag, s=s, cmap=cmap, norm=_symmetric_norm(W_imag),zorder=2)
     _colorbar(fig, ax, sc, r"Im $w(z)$")
     ax.set_xlabel("Re $z$ (eV)")
     ax.set_ylabel("Im $z$ (eV)")
@@ -1040,7 +1314,7 @@ def plot_contour(E_list, eta_list, W_real, W_imag, main_folder_local=None, ax=No
 def plot_pz_bands(H_0, H_0_DFT, path, sym_names, main_folder_local=None, ax=None,
                   width=None, title=None, ylim=(-2, 2), npts: int = 60):
     """Band structure of the DFT Hamiltonian (black) and of the reduced basis (vermillion,
-    dashed) along `path` (sisl.BandStructure points, labels `sym_names`). Returns the figure."""
+    dashed) along `path` (sisl.BandStructure points, labels `sym_names`). Returns (fig, ax)."""
     fig, ax = _new_ax(ax, width if width is not None else 2.6, aspect=1.6)
     for ham, col, ls, lab in ((H_0_DFT, "0.1", "-", "DFT"), (H_0, PALETTE[1], "--", "reduced basis")):
         band = sisl.BandStructure(ham, path, npts, sym_names)
@@ -1059,18 +1333,64 @@ def plot_pz_bands(H_0, H_0_DFT, path, sym_names, main_folder_local=None, ax=None
     _title(ax, "", title)
     if main_folder_local is not None:
         save_figure(fig, os.path.join(main_folder_local, "plots", "Bands.pdf"))
-    return fig
+    return fig, ax
+
+
+@_styled
+def plot_lambda_scan(scans, ax=None, labels=None, title=None, width=None):
+    """J(lambda)/lambda^2 of one or several run_exchange(method='lambda_scan') results.
+
+    Filled markers: the reference keeps the DFT occupation at that lambda (in-gap count passes);
+    open markers: it does not (a level crossed or reached mu). Dashed: the second-order limit of
+    the perturbative branch, when one exists; dotted: the lambda where that branch ends. A
+    symmetric-log axis is used when the values span more than two decades (resonant points).
+    Returns (fig, ax)."""
+    scans = scans if isinstance(scans, (list, tuple)) else [scans]
+    fig, ax = _new_ax(ax, width, aspect=0.72)
+    allv = []
+    for k, sc in enumerate(scans):
+        cfg = sc.runs[-1].config
+        lab = labels[k] if labels else (f"{cfg.get('defect_i')}-{cfg.get('defect_j')} "
+                                         f"n={cfg.get('n_dist')} ({cfg.get('reference_used', '')})")
+        y = sc.J_over_lam2
+        allv.extend(np.abs(y))
+        col = PALETTE[k % len(PALETTE)]
+        ax.plot(sc.lams, y, "-", lw=1.0, color=col, label=lab)
+        ax.plot(sc.lams[sc.ok], y[sc.ok], "o", ms=5, color=col)
+        ax.plot(sc.lams[~sc.ok], y[~sc.ok], "o", ms=5, mfc="white", mec=col)
+        if sc.second_order_meV is not None:
+            ax.axhline(sc.second_order_meV, color=col, ls="--", lw=0.8)
+        if sc.lam_break is not None:
+            ax.axvline(sc.lam_break, color=col, ls=":", lw=0.8)
+    v = np.asarray(allv)
+    v = v[v > 0]
+    if v.size and v.max() / max(np.median(v), 1e-12) > 100:
+        ax.set_yscale("symlog", linthresh=max(float(np.median(v)), 1e-3))
+    ax.axhline(0, color="0.7", lw=0.5)
+    ax.set_xlabel(r"$\lambda$ (splitting scale, $\Delta \to \lambda\Delta$)")
+    ax.set_ylabel(r"$J(\lambda)/\lambda^2$ (meV)")
+    _legend_below(ax, ax.get_legend_handles_labels()[0])
+    _title(ax, "filled: DFT occupation kept; open: a level at or across $\\mu$", title)
+    return fig, ax
 
 
 def plot_all(run: ExchangeRun, dos: bool = True, ylim=None):
-    """Every visualization of the tutorials for this run."""
+    """Every visualization of the tutorials for this run (orbital-resolved runs for the
+    contribution plots)."""
     print(run.summary())
     plot_setup(run, ylim=ylim)
-    plot_vertices(run)
-    plot_orbital_contributions(run)
+    plot_vertices(run, combined=True)
     plot_exchange_kernel(run)
-    plot_atomic_contributions(run)
-    atomic_contributions_table(run, top=15)
+    if run.result.J_orb_meV is not None:
+        plot_orbital_contributions(run)
+        plot_orbital_contributions(run, by="orbital", top=10)
+        plot_atomic_contributions(run)
+        if (run.config.get("vertex_projection") or run.config.get("vertex")) == "lp":
+            plot_atom_pairs(run)
+        atomic_contributions_table(run, top=15)
     if dos:
         plot_dos(run)
+        if run.config.get("builder") in ("DFTDevice", "SuperpositionDyson"):
+            plot_device_fermi_level(run, verbose=False)
     plt.show()
+

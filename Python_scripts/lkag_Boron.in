@@ -1,0 +1,33 @@
+# OpenJij input: two-defect LKAG (liechtenstein) on the DFT FM and AFM devices
+
+system_name     GNR
+pristine_file   /home/Magnetic_Interactions/Boron_heteroatoms/7AGNR/Siesta/siesta.fdf
+%block device_files
+  FM   /home/cluster_mount/J_GNRs/Boron_Systems/2B-7AGNRn/2B-7AGNR_19/FM/siesta.fdf
+  AFM  /home/cluster_mount/J_GNRs/Boron_Systems/2B-7AGNRn/2B-7AGNR_19/AFM/siesta.fdf
+%endblock device_files
+
+cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
+
+method            lkag
+defect_type       heteroatom      
+adatom_species    B
+group_cutoff      0.1                         
+pairs             B1-B2                       
+n_dist            0                        
+reference         both                              
+basis             pz+dpi
+vertex_projection lp       
+mu                auto      
+in_gap_check      error    
+region            disjoint
+
+region_wmin       1e-3                              
+longitudinal      true                              
+
+folder            ../Results/BoronHeteroatoms/LKAG/2B-7AGNR
+lead_eta          1e-5      
+
+self_energy_mode  compute
+orbital_resolved  true
+write_results     true 

@@ -4,28 +4,29 @@
 and device (both vertices), with a summary table and timings.
 
 For every pair and basis:
-  1. OpenJij periodic LKAG, vertex='onsite' (TB2J's definition), cell_resolved=True
+  1. OpenJij periodic LKAG, vertex_projection='atomic' (TB2J's definition), cell_resolved=True
   2. TB2J on the SAME reduced sisl Hamiltonian, k grid, regions and temperature as run 1
      (oj_periodic TB2J bridge; rank 0 only)
-  3. OpenJij periodic LKAG, vertex='full' (OpenJij default), cell_resolved=True
-  4. OpenJij device LKAG (electrodes), vertex='onsite' and vertex='full'
+  3. OpenJij periodic LKAG, vertex_projection='lp' (OpenJij default, Local Projection), cell_resolved=True
+  4. OpenJij device LKAG (electrodes), vertex_projection='atomic' and 'lp'
 The magnetic reference is chosen per pair by Lieb's sublattice rule (FM for anchors on the
 same sublattice, AFM otherwise)
 
 What the comparisons isolate (J = (E_FM - E_AFM)/2, J < 0 FM):
-  TB2J vs periodic onsite       TB2J's band window (E <= E_F + 5.1 eV) and its contour
+  TB2J vs periodic atomic       TB2J's band window (E <= E_F + 5.1 eV) and its contour
   periodic total vs J_ij(R=0)   periodic images (sum over R != 0)
   periodic J_ij(0) vs device    boundary, alignment and k sampling (should be ~0)
-  onsite vs full                inter-atomic Delta inside each region
+  atomic vs lp                  inter-atomic Delta inside each region and the half bonds
+                                crossing the region surfaces (Local Projection)
 
 Outputs (RESULTS = ../Results/HydrogenAdatomInGNR/tb2j_benchmark):
   tb2j_benchmark_n<n>.json / .csv / .md     summary rows (written after every pair; resumes)
   <basis>/<i>_<j>_n<n>/
-      periodic_onsite/   OpenJij run (+ TB2J/ : TB2J's own files and pairs_openjij_convention.csv)
-      periodic_full/     OpenJij run
-      device_onsite/     OpenJij run
-      device_full/       OpenJij run
-      cells.csv          J per cell R: OpenJij onsite, OpenJij full, TB2J (i-j, i-i, j-j)
+      periodic_atomic/   OpenJij run (+ TB2J/ : TB2J's own files and pairs_openjij_convention.csv)
+      periodic_lp/     OpenJij run
+      device_atomic/     OpenJij run
+      device_lp/       OpenJij run
+      cells.csv          J per cell R: OpenJij atomic, OpenJij lp, TB2J (i-j, i-i, j-j)
       summary.json       this pair's numbers and timings
 
 Run:
@@ -128,7 +129,7 @@ def lkag(pair, basis, ref, vertex, periodic, comm):
         inputs=INPUTS, cc_file=CC_FILE, folder=str(pair_dir(pair, basis)), results_name=name,
         defect_type="adatom", adatom_species="H", downfold=False,
         region="disjoint", region_assign="nearest", region_weight=REGION_WEIGHT, region_wmin=REGION_WMIN,
-        vertex=vertex, temperature_check=TEMPERATURE_CHECK, sparsity_atol=SPARSITY_ATOL,
+        vertex_projection=vertex, temperature_check=TEMPERATURE_CHECK, sparsity_atol=SPARSITY_ATOL,
         builder_kwargs={"axis": TRANSPORT_AXIS}, reference=ref, periodic=periodic, align=ALIGN,
         orbital_resolved=False, write_results=True, verbose=False, comm=comm, **kw)
     return run, time.perf_counter() - t0
@@ -173,17 +174,17 @@ def write_pairs(res, run, ref, path):
     return len(rows)
 
 
-def write_cells(path, on, full, tb):
+def write_cells(path, on, lp, tb):
     """cells.csv: one row per R; R = 0 of the self columns is the intra-region binding."""
-    r1, r2 = on.result, full.result
+    r1, r2 = on.result, lp.result
     Rs = [int(x) for x in r1.cell_R]
     order = sorted(range(len(Rs)), key=lambda m: (abs(Rs[m]), Rs[m]))
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["R", "d_ij_Ang",
-                    "ij_onsite", "ij_full", "ij_tb2j",
-                    "ii_onsite", "ii_full", "ii_tb2j",
-                    "jj_onsite", "jj_full", "jj_tb2j", "note"])
+                    "ij_atomic", "ij_lp", "ij_tb2j",
+                    "ii_atomic", "ii_lp", "ii_tb2j",
+                    "jj_atomic", "jj_lp", "jj_tb2j", "note"])
         for m in order:
             R = Rs[m]
             w.writerow([R, f"{r1.cell_distance[m]:.4f}"]
@@ -196,8 +197,8 @@ def table(rows):
     lines = []
     for basis in BASES:
         lines.append(f"\n### basis {basis}, n = {N_DIST}, regions >= {REGION_WMIN * 1000:g} meV")
-        lines.append("| pair | ref | spins | TB2J | periodic onsite | J_ij(0) onsite | images | device onsite "
-                     "| periodic full | J_ij(0) full | device full | TB2J vs onsite | onsite vs full "
+        lines.append("| pair | ref | spins | TB2J | periodic atomic | J_ij(0) atomic | images | device atomic "
+                     "| periodic lp | J_ij(0) lp | device lp | TB2J vs atomic | atomic vs lp "
                      "| t OpenJij (s) | t TB2J (s) |")
         lines.append("|" + "---|" * 15)
         for pair in PAIRS:
@@ -211,13 +212,13 @@ def table(rows):
             f = lambda x: "–" if x is None else f"{x:+.5f}"
             pct = lambda a, b: "–" if a is None or b is None else f"{100 * (a / b - 1):+.2f} %"
             lines.append(
-                f"| {r['pair']} | {r['reference']} | {r['n_spins']} | {f(r['J_tb2j'])} | {f(r['J_periodic_onsite'])} "
-                f"| {f(r['J0_onsite'])} | {f(r['images_onsite'])} | {f(r['J_device_onsite'])} "
-                f"| {f(r['J_periodic_full'])} | {f(r['J0_full'])} | {f(r['J_device_full'])} "
-                f"| {pct(r['J_tb2j'], r['J_periodic_onsite'])} | {pct(r['J_periodic_onsite'], r['J_periodic_full'])} "
+                f"| {r['pair']} | {r['reference']} | {r['n_spins']} | {f(r['J_tb2j'])} | {f(r['J_periodic_atomic'])} "
+                f"| {f(r['J0_atomic'])} | {f(r['images_atomic'])} | {f(r['J_device_atomic'])} "
+                f"| {f(r['J_periodic_lp'])} | {f(r['J0_lp'])} | {f(r['J_device_lp'])} "
+                f"| {pct(r['J_tb2j'], r['J_periodic_atomic'])} | {pct(r['J_periodic_atomic'], r['J_periodic_lp'])} "
                 f"| {r['t_openjij']:.0f} | {r['t_tb2j']:.0f} |")
     lines.append("\nJ in meV, J = (E_FM - E_AFM)/2 (J < 0 FM). images = sum over R != 0 of the periodic "
-                 "onsite run; J_ij(0) = direct pair; cells.csv in each pair folder has all R. The R = 0 "
+                 "atomic run; J_ij(0) = direct pair; cells.csv in each pair folder has all R. The R = 0 "
                  "self entries (intra-region binding, comparison only) differ strongly from TB2J's: TB2J "
                  "keeps only the bands below E_F + 5.1 eV, which matters for neighbouring atoms.")
     return "\n".join(lines)
@@ -255,7 +256,7 @@ for basis in BASES:
         try:
             T = {}
             # 1. periodic, on-site vertex (TB2J's definition)
-            on, T["periodic_onsite"] = lkag(pair, basis, ref, "onsite", True, COMM)
+            on, T["periodic_atomic"] = lkag(pair, basis, ref, "atomic", True, COMM)
             # 2. TB2J on the Hamiltonian and regions of run 1 (rank 0)
             out, tb = None, None
             if rank == 0:
@@ -271,39 +272,39 @@ for basis in BASES:
                 tb = tb2j_cells(out["tb2j"], on, ref)
             if COMM is not None:
                 COMM.Barrier()
-            # 3. periodic, full vertex
-            full, T["periodic_full"] = lkag(pair, basis, ref, "full", True, COMM)
+            # 3. periodic, lp vertex
+            lp, T["periodic_lp"] = lkag(pair, basis, ref, "lp", True, COMM)
             # 4. device (electrodes), both vertices
-            dev_on = dev_full = None
+            dev_on = dev_lp = None
             if RUN_DEVICE:
-                dev_on, T["device_onsite"] = lkag(pair, basis, ref, "onsite", False, COMM)
-                dev_full, T["device_full"] = lkag(pair, basis, ref, "full", False, COMM)
+                dev_on, T["device_atomic"] = lkag(pair, basis, ref, "atomic", False, COMM)
+                dev_lp, T["device_lp"] = lkag(pair, basis, ref, "lp", False, COMM)
 
             if rank == 0:
-                write_cells(pair_dir(pair, basis) / "cells.csv", on, full, tb)
-                R_on, R_full = list(on.result.cell_R), list(full.result.cell_R)
+                write_cells(pair_dir(pair, basis) / "cells.csv", on, lp, tb)
+                R_on, R_lp = list(on.result.cell_R), list(lp.result.cell_R)
                 J0_on = float(on.result.J_cell_meV[0, R_on.index(0)])
-                J0_full = float(full.result.J_cell_meV[0, R_full.index(0)])
+                J0_lp = float(lp.result.J_cell_meV[0, R_lp.index(0)])
                 row = dict(
                     pair=f"{pair[0]}-{pair[1]}", basis=basis, reference=ref, n_dist=N_DIST,
                     region_wmin=REGION_WMIN, n_spins=out["n_spins"], kgrid=list(on.obj.kgrid),
                     distance_Ang=float(on.obj.anchor_distance),
                     J_tb2j=out["J_tb2j"], J_tb2j_cell0=tb["ij"].get(0),
-                    J_periodic_onsite=on.J_meV, J0_onsite=J0_on, images_onsite=on.J_meV - J0_on,
-                    J_periodic_full=full.J_meV, J0_full=J0_full, images_full=full.J_meV - J0_full,
-                    J_device_onsite=None if dev_on is None else dev_on.J_meV,
-                    J_device_full=None if dev_full is None else dev_full.J_meV,
-                    intra_onsite=[float(on.result.J_cell_meV[n, R_on.index(0)]) for n in (1, 2)],
+                    J_periodic_atomic=on.J_meV, J0_atomic=J0_on, images_atomic=on.J_meV - J0_on,
+                    J_periodic_lp=lp.J_meV, J0_lp=J0_lp, images_lp=lp.J_meV - J0_lp,
+                    J_device_atomic=None if dev_on is None else dev_on.J_meV,
+                    J_device_lp=None if dev_lp is None else dev_lp.J_meV,
+                    intra_atomic=[float(on.result.J_cell_meV[n, R_on.index(0)]) for n in (1, 2)],
                     intra_tb2j=[tb["ii"].get(0), tb["jj"].get(0)],
                     tb2j_smearing_K=out["smearing_K"], tb2j_nz=out["nz"],
                     seconds={k_: round(v, 1) for k_, v in T.items()},
                     t_openjij=sum(v for k_, v in T.items() if k_ != "tb2j"), t_tb2j=T["tb2j"],
                     results_dir=str(pair_dir(pair, basis)))
                 (pair_dir(pair, basis) / "summary.json").write_text(json.dumps(row, indent=2))
-                print(f"TB2J {out['J_tb2j']:+.6f} | periodic onsite {on.J_meV:+.6f} (R=0 {J0_on:+.6f}) | "
-                      f"periodic full {full.J_meV:+.6f} | device onsite "
-                      f"{'–' if dev_on is None else f'{dev_on.J_meV:+.6f}'} | device full "
-                      f"{'–' if dev_full is None else f'{dev_full.J_meV:+.6f}'} meV", flush=True)
+                print(f"TB2J {out['J_tb2j']:+.6f} | periodic atomic {on.J_meV:+.6f} (R=0 {J0_on:+.6f}) | "
+                      f"periodic lp {lp.J_meV:+.6f} | device atomic "
+                      f"{'–' if dev_on is None else f'{dev_on.J_meV:+.6f}'} | device lp "
+                      f"{'–' if dev_lp is None else f'{dev_lp.J_meV:+.6f}'} meV", flush=True)
                 TB.cell_table(on)
         except Exception as exc:                     # keep going; the row is retried next run
             row = dict(pair=f"{pair[0]}-{pair[1]}", basis=basis, error=f"{type(exc).__name__}: {exc}")
@@ -319,9 +320,9 @@ if rank == 0:
     print(table(rows))
     OUT.with_suffix(".md").write_text(table(rows) + "\n")
     cols = ["pair", "basis", "reference", "n_spins", "distance_Ang", "J_tb2j", "J_tb2j_cell0",
-            "J_periodic_onsite", "J0_onsite", "images_onsite", "J_device_onsite",
-            "J_periodic_full", "J0_full", "images_full", "J_device_full",
-            "intra_onsite", "intra_tb2j", "t_openjij", "t_tb2j", "seconds", "error"]
+            "J_periodic_atomic", "J0_atomic", "images_atomic", "J_device_atomic",
+            "J_periodic_lp", "J0_lp", "images_lp", "J_device_lp",
+            "intra_atomic", "intra_tb2j", "t_openjij", "t_tb2j", "seconds", "error"]
     with open(OUT.with_suffix(".csv"), "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         w.writeheader()

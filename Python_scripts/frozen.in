@@ -18,4 +18,7 @@ reference       both
 frozen_region   j                      # region whose exchange field is rotated
 n_angles        8                      # angles in (0, pi): harmonics 1..8
 basis           pz+dpi+dz2[5]
+vertex_projection lp        # projection: lp (default, Local Projection) | block | atomic (TB2J-like)
+mu                auto      # contour end: own E_F of the file(s) (gapped electrodes), electrode E_F (metallic / TranSiesta 0 V); 'electrode' = before 9 Dec
+in_gap_check      error     # count of in-gap levels vs the DFT state: error (stop, default) | warn | off
 folder          ../results/frozen

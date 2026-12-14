@@ -3,15 +3,17 @@
 Kernels on the complex contour z (TranSIESTA TSCCEQ points, sum_z w F(z) = int f(e) F(e) de;
 Papior et al., Comput. Phys. Commun. 212, 8 (2017)):
 
-  rkky               K = Tr[D_i G0_ij D_j G0_ji]              pristine G0 (superposition system,
-                                                              no adatom vertex term)
-  rkky_sup           same kernel, spin-averaged G_V of the superposed reference
+  rkky               K = Tr[D_i G0_ij D_j G0_ji]              pristine G0 (superposition system);
+                                                              D = carbon Delta (+ Sigma_up - Sigma_dn
+                                                              of the adatoms, downfold=True)
   liechtenstein(_sup) K = Tr[D_i Gup_ij D_j Gdn_ji]           LKAG, Liechtenstein et al.,
                                                               JMMM 67, 65 (1987)
-  The three single-defect methods are successive approximations of one assembled pair
-  model (liechtenstein_sup -> rkky_sup for delta_scale -> 0 -> rkky for V_x -> 0); with
-  'region' vertices (default) and the same regions in all of them. Derivations, including
-  the downfolded adatom vertices: docs/derivations.pdf (8 Dec 2026).
+  The single-defect methods share one assembled pair model, 'region' vertices (default) and
+  the same regions. rkky_sup (second order around the spin-averaged superposition) was
+  removed on 10 Dec 2026 (resonant for defects with an unpaired electron, see
+  oj_device.RKKY_SUP_REMOVED); lambda_scan (Delta -> lambda Delta at a fixed spin-averaged
+  Hamiltonian) shows where the weak-field expansion holds. Derivations, including the
+  downfolded adatom vertices: docs/derivations.pdf (8 Dec 2026).
   J = 1000 Im sum_z p w K(z) [meV],  p = -1/(2 pi):  J = (E_FM - E_AFM)/2, J < 0 FM.
   AFM reference: the kernel with signed vertices is -J; the sign is flipped (s_i s_j).
   longitudinal=True: P = same with (K_upup + K_dndn)/2 (longitudinal response). TB2J's
@@ -40,12 +42,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from scipy import sparse
 from scipy.sparse.linalg import splu
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 import oj_device as ojd
-from oj_device import DFTDevice, PristineTiled, SuperpositionDyson, auto_spec, canonical_method, load_defects
+from oj_device import DFTDevice, SuperpositionDyson, auto_spec, canonical_method, load_defects
 from oj_parallel import build_key, cache_dir, limit_blas_threads, load_build, save_build
 
-__all__ = ['DEFAULT_PREFACTOR', 'ExchangeRun', 'METHODS', 'ReferenceRuns', 'atom_pair_J', 'calculate_exchange_dyson', 'lp_orbital_contribution', 'project_vertices', 'check_contour_temperature', 'load_inputs', 'load_results', 'run_exchange']
+__all__ = ['DEFAULT_PREFACTOR', 'ExchangeRun', 'LambdaScan', 'METHODS', 'ReferenceRuns', 'atom_pair_J', 'calculate_exchange_dyson', 'check_contour_temperature', 'lambda_scan', 'load_inputs', 'load_results', 'lp_orbital_contribution', 'project_vertices', 'run_exchange']
 
 
 # ============================================================================
@@ -186,12 +188,12 @@ class ExchangeResult:
     # orb_i/orb_j and J_orb_meV are on the REGIONS: J_orb_meV[a, b] is the exchange of the
     # orbital LP vertices (P_a X + X P_a)/2, so its atom blocks are the atom-pair J_ab and
     # everything sums to J (lp_orbital_contribution; atom_pair_J).
-    vertex: Optional[str] = None
+    vertex_projection: Optional[str] = None
     support_i: Optional[np.ndarray] = None
     support_j: Optional[np.ndarray] = None
     # Global-rotation sum rule (sum_rule_check=True), same prefactor and sign as J (meV):
     #   K_i  curvature of rotating region i alone; K_ij (= J), K_iR coupling of i to the rest;
-    #   violation = K_i - K_ij - K_iR (0 for a complete partition, i.e. vertex='lp').
+    #   violation = K_i - K_ij - K_iR (0 for a complete partition, i.e. vertex_projection='lp').
     sum_rule: Optional[dict] = None
 
     _CELL_FIELDS = ("cell_R", "J_cell_meV", "cell_distance", "weighted_cell_kernel_RE", "cell_check")
@@ -232,8 +234,8 @@ class ExchangeResult:
         for name in self._CELL_FIELDS:
             if getattr(self, name) is not None:
                 data[name] = np.asarray(getattr(self, name))
-        if self.vertex is not None:
-            data["vertex"] = str(self.vertex)
+        if self.vertex_projection is not None:
+            data["vertex_projection"] = str(self.vertex_projection)
         for name in ("support_i", "support_j"):
             if getattr(self, name) is not None:
                 data[name] = np.asarray(getattr(self, name), dtype=int)
@@ -278,7 +280,8 @@ class ExchangeResult:
                 weighted_P_kernel_kE=(f["weighted_P_kernel_kE"].copy()
                                       if "weighted_P_kernel_kE" in f.files else None),
                 **{name: f[name].copy() for name in cls._CELL_FIELDS if name in f.files},
-                vertex=str(f["vertex"].item()) if "vertex" in f.files else None,
+                vertex_projection=(str(f["vertex_projection"].item()) if "vertex_projection" in f.files
+                                   else str(f["vertex"].item()) if "vertex" in f.files else None),
                 support_i=f["support_i"].copy() if "support_i" in f.files else None,
                 support_j=f["support_j"].copy() if "support_j" in f.files else None,
                 sum_rule=(dict(zip(cls._SUM_KEYS, map(float, f["sum_rule"])))
@@ -396,65 +399,6 @@ def _validate_vertex(Delta, orbitals, n, label):
         raise ValueError(f"{label}: Delta {D.shape} incompatible with {len(orb)} orbitals")
     return D, orb
 
-def prepare_exchange_vertex(Delta, orb, downfold=None, mapped_c_orbs=None):
-    """Embed static perturbation and optionally attach adatom downfolding data.
-
-    The saved downfolding data use ORIGINAL impurity orbital indices.
-    mapped_c_orbs must be the matching DEVICE indices in the same order.
-    """
-    orb = np.asarray(orb, dtype=int)
-    D = sparse.csr_matrix(Delta, dtype=np.complex128)
-    if D.shape != (len(orb), len(orb)):
-        raise ValueError("Static Delta shape mismatch")
-    if len(np.unique(orb)) != len(orb):
-        raise ValueError("Duplicate static orbital indices")
-
-    if downfold is None:
-        if mapped_c_orbs is not None:
-            raise ValueError("mapped_c_orbs requires downfold data")
-        return {"Delta": D.copy(), "orb": orb.copy(),
-                "downfold": None, "idx_H": None}
-
-    c = np.asarray(mapped_c_orbs, dtype=int)
-    if c.ndim != 1 or len(c) != len(downfold["c_orbs"]):
-        raise ValueError("Adatom downfolding: coupled-orbital mapping size mismatch")
-    if len(np.unique(c)) != len(c):
-        raise ValueError("Adatom downfolding: duplicate mapped coupled orbitals")
-
-    orb_eff = np.union1d(orb, c)
-    idx_static = np.searchsorted(orb_eff, orb)
-    idx_H = np.searchsorted(orb_eff, c)
-
-    # Sparse embedding of static Delta (do not densify the entire region).
-    coo = D.tocoo()
-    Delta_base = sparse.coo_matrix(
-        (coo.data, (idx_static[coo.row], idx_static[coo.col])),
-        shape=(len(orb_eff), len(orb_eff)),
-        dtype=np.complex128,
-    ).tocsr()
-    return {"Delta": Delta_base, "orb": orb_eff,
-            "downfold": downfold, "idx_H": idx_H}
-
-def evaluate_exchange_vertex(z, vertex):
-    """Return CSR Delta_eff(z), compatible with _selected_product."""
-    D = vertex["Delta"]
-    if vertex["downfold"] is None:
-        return D
-
-    data = vertex["downfold"]
-    Delta_H = (ojd.adatom_self_energy(z, data, 0)
-               - ojd.adatom_self_energy(z, data, 1))
-    idx = vertex["idx_H"]
-    m = len(idx)
-    if Delta_H.shape != (m, m):
-        raise ValueError("Adatom vertex correction shape mismatch")
-
-    correction = sparse.coo_matrix(
-        (Delta_H.ravel(), (np.repeat(idx, m), np.tile(idx, m))),
-        shape=D.shape,
-    ).tocsr()
-    return D + correction
-
 def print_exchange_header(method_text, rows, header=None):
     """Header of an exchange run: Method, then the run rows (`header` first)."""
     ojd._section("Exchange calculation")
@@ -480,7 +424,7 @@ def print_exchange_result(J_meV, method, seconds, P=None, sum_rule=None):
         print(f"Sum rule (global rotation, units of J): K_i = {k['K_i']:+.6f}, K_ij = {k['K_ij']:+.6f}, "
               f"K_iR = {k['K_iR']:+.6f} meV")
         print(f"{'':20s}violation K_i - K_ij - K_iR = {k['violation']:+.3e} meV "
-              f"({100 * rel:.3g} % of |K_ij|; 0 for a complete partition, vertex='lp')")
+              f"({100 * rel:.3g} % of |K_ij|; 0 for a complete partition, vertex_projection='lp')")
     ojd._close()
 
 def calculate_exchange(
@@ -513,11 +457,6 @@ def calculate_exchange(
     mpi=False,
     lead_mu=0.0,
     distance=None,
-    downfold=False,
-    adatom_i=None,
-    adatom_j=None,
-    mapped_c_orbs_i=None,
-    mapped_c_orbs_j=None,
     header=None,
     regions=None,
     lp_fields=None,
@@ -591,22 +530,15 @@ def calculate_exchange(
         Divide contour energies between mpi4py ranks; rank 0 returns result.
     lead_mu : float
         Chemical potential written in TBTGF header (eV).
-    downfold : bool
-        LEGACY, PristineTiled 'rkky' only: vertex + Sigma_A^up - Sigma_A^dn with the bare G0
-        ('dressed vertex' ansatz, not a term of the pair expansion; run_exchange no longer
-        uses it).
-        If True, requires adatom_i, adatom_j (prepare_adatom_downfold data of any
-        adatom species), mapped_c_orbs_i and mapped_c_orbs_j. 'liechtenstein' keeps
-        the adatoms explicit.
     longitudinal : bool
         'liechtenstein': also integrate the same-spin kernel P (result.P_meV). The
         extra blocks G_up_ji, G_dn_ij come from the transposes when A is complex
         symmetric (real H at Gamma, checked per energy; no new solve), otherwise from
-        extra back-substitutions with the same LU factors. 'rkky': P = J (one G).
+        extra back-substitutions with the same LU factors.
 
     regions : (region_i, region_j) device orbitals of the two (disjoint) regions when the
         vertices are projected (Device.exchange_kwargs after project_vertices). With
-        vertex='lp' the vertices live on their supports (orb_i, orb_j: region + one bond
+        vertex_projection='lp' the vertices live on their supports (orb_i, orb_j: region + one bond
         shell), which share the half i-j bonds; disjointness is checked on the regions.
     lp_fields : ((Xr_i, Xc_i, pos_i), (Xr_j, Xc_j, pos_j)) of oj_device.lp_vertex: with
         orbital_resolved the orbital arrays are on the REGIONS and give the exchange of the
@@ -618,10 +550,11 @@ def calculate_exchange(
         projection assigns to no region (zero for 'lp'). Solves the columns of S_i for both
         spins instead of S_j / S_i (needs real H, checked).
 
-    Exchange kernels (the user-selected prefactor is applied afterwards):
-        rkky          : Tr[Delta_i G0_ij Delta_j G0_ji]
+    Exchange kernel (the user-selected prefactor is applied afterwards):
         liechtenstein : Tr[Delta_i Gup_ij Delta_j Gdn_ji]   (LKAG, Liechtenstein et al.,
                         JMMM 67, 65 (1987); K_dnup gives the same J for real H at Gamma)
+    The second-order rkky and liechtenstein_sup run on the superposition (Dyson) system:
+    calculate_exchange_dyson.
         The result uses 1000 * Im(sum_kE prefactor * weight * kernel) in meV.
     verbose : True -> run header and result (rank 0); 2 -> also one line per
         k point and contour energy.
@@ -632,28 +565,6 @@ def calculate_exchange(
     t_start = time.perf_counter()
     method = method.lower().strip()
 
-    # Downfolding is opt-in and requires both impurities and their mappings.
-    if not isinstance(downfold, (bool, np.bool_)):
-        raise TypeError("downfold must be True or False")
-    adatom_args = {
-        "adatom_i": adatom_i,
-        "adatom_j": adatom_j,
-        "mapped_c_orbs_i": mapped_c_orbs_i,
-        "mapped_c_orbs_j": mapped_c_orbs_j,
-    }
-    if downfold:
-        missing = [name for name, value in adatom_args.items() if value is None]
-        if missing:
-            raise ValueError( "downfold=True requires adatom_i, adatom_j, mapped_c_orbs_i and mapped_c_orbs_j. "
-                "Missing: " + ", ".join(missing))
-        for label in ("adatom_i", "adatom_j"):
-            if not isinstance(adatom_args[label], dict):
-                raise TypeError(f"{label} must be a loaded downfolding dictionary")
-    else:
-        unused = [name for name, value in adatom_args.items() if value is not None]
-        if unused:
-            raise ValueError("downfold=False but adatom downfolding arguments were supplied: "+ ", ".join(unused))
-
     from oj_parallel import mpi_comm
 
     comm, rank, size = mpi_comm(mpi)
@@ -663,16 +574,15 @@ def calculate_exchange(
     if (mpi or self_energy_mode != "compute") and calculation_folder is None:
         raise ValueError("calculation_folder required for MPI or TBTGF I/O")
     # Sanity checks
-    if method not in {"rkky", "liechtenstein"}:
-        raise ValueError("method must be 'rkky' or 'liechtenstein'")
+    if method != "liechtenstein":
+        raise ValueError("calculate_exchange is the LKAG kernel of a device: method='liechtenstein' "
+                         "(rkky and liechtenstein_sup: calculate_exchange_dyson)")
     if rhs_batch < 1:
         raise ValueError("rhs_batch must be >=1")
     # NEW: NM and Liechtenstein use one common two-defect reference.
     if isinstance(H_ref, (list, tuple)):
         raise ValueError(f"{method} requires a single reference Hamiltonian")
-    if method == "liechtenstein" and downfold:
-        raise ValueError(f"{method} keeps adatom orbitals explicitly; downfold=False required")
-    if method == "liechtenstein" and not H_ref.spin.is_polarized:
+    if not H_ref.spin.is_polarized:
         raise ValueError("Liechtenstein requires one spin-polarized two-defect H_ref")
     H_refs = [H_ref]
     H_base = H_refs[0]
@@ -718,15 +628,13 @@ def calculate_exchange(
     Di, oi = _validate_vertex(Delta_i, orb_i, n, "i")
     Dj, oj = _validate_vertex(Delta_j, orb_j, n, "j")
 
-    # NEW: local spin rotations must have disjoint orbital regions (with vertex='lp' the
+    # NEW: local spin rotations must have disjoint orbital regions (with vertex_projection='lp' the
     # supports oi, oj share the half i-j bonds; the regions themselves are disjoint).
     reg_i, reg_j = ((np.asarray(regions[0], dtype=int), np.asarray(regions[1], dtype=int))
                     if regions is not None else (oi, oj))
     if method == "liechtenstein" and np.intersect1d(reg_i, reg_j).size:
         raise ValueError("Liechtenstein magnetic regions overlap; use disjoint radius/masks")
     projection = ojd.check_vertex(vertex_projection) if vertex_projection else "block"
-    if lp_fields is not None and downfold:
-        raise ValueError("lp_fields and downfold cannot be combined")
     lp_orb = bool(orbital_resolved and lp_fields is not None)
     if sum_rule_check and method != "liechtenstein":
         raise ValueError("sum_rule_check is available for the 'liechtenstein' kernel")
@@ -748,22 +656,8 @@ def calculate_exchange(
                                   "Local Projection); enlarge the buffer (N_buffer) or the device",
                                   stacklevel=2)
 
-    # vertex with downfoalding
-    vertex_i = prepare_exchange_vertex(
-        Di, oi,
-        downfold=adatom_i if downfold else None,
-        mapped_c_orbs=mapped_c_orbs_i if downfold else None,
-    )
-    vertex_j = prepare_exchange_vertex(
-        Dj, oj,
-        downfold=adatom_j if downfold else None,
-        mapped_c_orbs=mapped_c_orbs_j if downfold else None,
-    )
-    orb_i_eff = vertex_i["orb"]
-    orb_j_eff = vertex_j["orb"]
-    # Check mapped indices against device size before the expensive LU loop.
-    _validate_vertex(vertex_i["Delta"], orb_i_eff, n, "i effective")
-    _validate_vertex(vertex_j["Delta"], orb_j_eff, n, "j effective")
+    orb_i_eff, orb_j_eff = oi, oj
+    Delta_i_z, Delta_j_z = Di, Dj                      # static vertices
 
     # 2. Complex Contour
     z_array = np.asarray(energies, dtype=np.complex128)
@@ -777,8 +671,6 @@ def calculate_exchange(
                 ("k points", ojd.kpoint_text(kvals, kw, nk, trs)),
                 ("Vertex orbitals", f"i={len(orb_i_eff)}, j={len(orb_j_eff)} "
                                     f"(overlap {np.intersect1d(orb_i_eff, orb_j_eff).size})")]
-        if downfold:
-            rows.append(("Downfolded adatoms", "yes (vertex correction on the coupled carbons)"))
         rows += [("Contour energies", f"{len(z_array)}" + (f" on {size} ranks" if size > 1 else "")),
                  ("Self-energies", self_energy_mode),
                  ("Prefactor", f"{complex(prefactor).real:.6f}")]
@@ -793,13 +685,7 @@ def calculate_exchange(
                 calculation_folder, H_refs, method, Di, oi, Dj, oj, z_array, w_array,
                 nk, axes, trs, spin_independent_leads, orbital_resolved, prefactor,
                 left_orbs, right_orbs, lead_eta, semi_L, semi_R,
-                rank=rank, results_name=results_name,
-                downfold=downfold,
-                adatom_i=adatom_i if downfold else None,
-                adatom_j=adatom_j if downfold else None,
-                mapped_c_orbs_i=mapped_c_orbs_i if downfold else None,
-                mapped_c_orbs_j=mapped_c_orbs_j if downfold else None,
-            )
+                rank=rank, results_name=results_name)
         except Exception as exc:
             config_error = f'{type(exc).__name__}: {exc}'
     if comm is not None:
@@ -840,8 +726,6 @@ def calculate_exchange(
     orb_out_i, orb_out_j = (reg_i, reg_j) if lp_orb else (orb_i_eff, orb_j_eff)
     sum_terms = np.zeros(3, dtype=complex) if sum_rule_check else None
     if sum_rule_check:
-        Vi_dev = _embed(vertex_i["Delta"], orb_i_eff, n)
-        Vj_dev = _embed(vertex_j["Delta"], orb_j_eff, n)
         cols_i = np.asarray(orb_i_eff, dtype=int)
         atom_of = np.asarray(H_base.geometry.o2a(np.arange(n))) if projection == "atomic" else None
     orb_integrated = np.zeros((len(orb_out_i), len(orb_out_j)), dtype=complex) if orbital_resolved else None
@@ -866,26 +750,18 @@ def calculate_exchange(
     else:
         orb_kernels = None
     p = complex(prefactor)
-    P_kernels = (np.zeros((len(kvals), len(z_array)), dtype=np.complex128)
-                 if longitudinal and method == "liechtenstein" else None)
+    P_kernels = np.zeros((len(kvals), len(z_array)), dtype=np.complex128) if longitudinal else None
 
     #5. Loop over kpts
     for ik, kvec in enumerate(kvals):
         # 6. Get Hk,Sk
         Sk = sparse.csc_matrix(H_base.Sk(k=kvec, format="csr"), dtype=complex)
-        if method == "rkky":
-            Hk0 = H_base.Hk(k=kvec, spin=0, format="csr") if H_base.spin.is_polarized \
-                else H_base.Hk(k=kvec, format="csr")
-            Hk0 = sparse.csc_matrix(Hk0, dtype=complex)
-        else:  # liechtenstein: both spins of the SAME two-defect Hamiltonian
-            Hkup = sparse.csc_matrix(H_base.Hk(k=kvec, spin=0, format="csr"), dtype=complex)
-            Hkdn = sparse.csc_matrix(H_base.Hk(k=kvec, spin=1, format="csr"), dtype=complex)
+        # both spins of the SAME two-defect Hamiltonian
+        Hkup = sparse.csc_matrix(H_base.Hk(k=kvec, spin=0, format="csr"), dtype=complex)
+        Hkdn = sparse.csc_matrix(H_base.Hk(k=kvec, spin=1, format="csr"), dtype=complex)
 
         for ie in range(rank, len(z_array), size):
             z = z_array[ie]
-            # Delta + Delta(z)
-            Delta_i_z = evaluate_exchange_vertex(z, vertex_i)
-            Delta_j_z = evaluate_exchange_vertex(z, vertex_j)
 
             # At this (k,E), cache embedding by spin to avoid repeated TBTGF reads.
             sigma_by_spin = {}
@@ -901,7 +777,7 @@ def calculate_exchange(
                     sigma_by_spin[key] = ojd._lead_embedding(n, terms)
                 return sigma_by_spin[key]
             shared_sigma = None
-            if method == "liechtenstein" and spin_independent_leads:
+            if spin_independent_leads:
                 # NEW: physically NM leads use the same self-energy for up/down.
                 shared_sigma = embedded_sigma(0)
 
@@ -930,87 +806,73 @@ def calculate_exchange(
                     return splu(A), ojd._is_complex_symmetric(A)
                 return splu(A)
             orb_contribution = None
-            if method == "rkky":
-                # x=(G0ijDelta_j) y=(G0_jiDelta_ij)
-                lu = factor(Hk0, None)
+            # NEW: standard common-reference kernel Gup_ij Dj Gdn_ji Di.
+            # Factorize one spin at a time to limit LU memory usage.
+            if sum_rule_check:
+                # columns of S_i of both spins give every block (A complex symmetric):
+                # G_ij = G[S_j, S_i]^T, G_ji = G[S_j, S_i], and the sum-rule traces
+                Cs = []
+                for Hs, sp in ((Hkup, 0), (Hkdn, 1)):
+                    lu, sym = factor(Hs, sp, check_symmetric=True)
+                    if not sym:
+                        raise ValueError("sum_rule_check needs a real Hamiltonian at Gamma "
+                                         "(A = zS - H - Sigma complex symmetric)")
+                    Cs.append(_selected_block(lu, np.arange(n), cols_i, rhs_batch))
+                    del lu
+                Cu, Cd = Cs
+                Gu_ij, Gd_ji = Cu[orb_j_eff, :].T, Cd[orb_j_eff, :]
+                x_up = _times_sparse(Gu_ij, Delta_j_z)
+                y_dn = _times_sparse(Gd_ji, Delta_i_z)
                 if lp_orb:
-                    G_ij = _selected_block(lu, orb_i_eff, orb_j_eff, rhs_batch)
-                    G_ji = _selected_block(lu, orb_j_eff, orb_i_eff, rhs_batch)
-                    x, y = _times_sparse(G_ij, Delta_j_z), _times_sparse(G_ji, Delta_i_z)
-                    orb_contribution = lp_orbital_contribution(G_ij, G_ji, *lp_fields)
-                else:
-                    x = _selected_product(lu, orb_i_eff, orb_j_eff, Delta_j_z, rhs_batch)
-                    y = _selected_product(lu, orb_j_eff, orb_i_eff, Delta_i_z, rhs_batch)
-                del lu
-                contribution = x * y.T
-            if method == "liechtenstein":
-                # NEW: standard common-reference kernel Gup_ij Dj Gdn_ji Di.
-                # Factorize one spin at a time to limit LU memory usage.
-                if sum_rule_check:
-                    # columns of S_i of both spins give every block (A complex symmetric):
-                    # G_ij = G[S_j, S_i]^T, G_ji = G[S_j, S_i], and the sum-rule traces
-                    Cs = []
-                    for Hs, sp in ((Hkup, 0), (Hkdn, 1)):
-                        lu, sym = factor(Hs, sp, check_symmetric=True)
-                        if not sym:
-                            raise ValueError("sum_rule_check needs a real Hamiltonian at Gamma "
-                                             "(A = zS - H - Sigma complex symmetric)")
-                        Cs.append(_selected_block(lu, np.arange(n), cols_i, rhs_batch))
-                        del lu
-                    Cu, Cd = Cs
-                    Gu_ij, Gd_ji = Cu[orb_j_eff, :].T, Cd[orb_j_eff, :]
-                    x_up = _times_sparse(Gu_ij, Delta_j_z)
-                    y_dn = _times_sparse(Gd_ji, Delta_i_z)
-                    if lp_orb:
-                        orb_contribution = lp_orbital_contribution(Gu_ij, Gd_ji, *lp_fields)
-                    if longitudinal:
-                        x_dn = _times_sparse(Gd_ji.T, Delta_j_z)
-                        y_up = _times_sparse(Cu[orb_j_eff, :], Delta_i_z)
-                        P_kernels[ik, ie] = p * w_array[ie] * 0.5 * (np.sum(x_up * y_up.T)
-                                                                    + np.sum(x_dn * y_dn.T))
-                    Xk = (Hkup - Hkdn).tocsr()
-                    VR = _rest_field(Xk, _embed(Delta_i_z, orb_i_eff, n), _embed(Delta_j_z, orb_j_eff, n),
-                                     (reg_i, reg_j), n, projection, atom_of)
-                    sum_terms += kw[ik] * p * w_array[ie] * np.array(_sum_rule_traces(
-                        Cu, Cd, cols_i, Delta_i_z, _embed(Delta_j_z, orb_j_eff, n), VR))
-                    del Cs, Cu, Cd
-                elif not longitudinal and lp_orb:
-                    lu_up = factor(Hkup, 0)
-                    Gu_ij = _selected_block(lu_up, orb_i_eff, orb_j_eff, rhs_batch)
-                    del lu_up
-                    lu_dn = factor(Hkdn, 1)
-                    Gd_ji = _selected_block(lu_dn, orb_j_eff, orb_i_eff, rhs_batch)
-                    del lu_dn
-                    x_up = _times_sparse(Gu_ij, Delta_j_z)
-                    y_dn = _times_sparse(Gd_ji, Delta_i_z)
                     orb_contribution = lp_orbital_contribution(Gu_ij, Gd_ji, *lp_fields)
-                elif not longitudinal:
-                    lu_up = factor(Hkup, 0)
-                    x_up = _selected_product(lu_up, orb_i_eff, orb_j_eff, Delta_j_z, rhs_batch)
-                    del lu_up
-                    lu_dn = factor(Hkdn, 1)
-                    y_dn = _selected_product(lu_dn, orb_j_eff, orb_i_eff, Delta_i_z, rhs_batch)
-                    del lu_dn
-                else:
-                    # Raw blocks G_ij (columns of j) instead of G_ij Delta_j: same number of
-                    # right-hand sides. G_ji = G_ij^T when A is complex symmetric.
-                    lu_up, sym_up = factor(Hkup, 0, check_symmetric=True)
-                    Gu_ij = _selected_block(lu_up, orb_i_eff, orb_j_eff, rhs_batch)
-                    Gu_ji = Gu_ij.T if sym_up else _selected_block(lu_up, orb_j_eff, orb_i_eff, rhs_batch)
-                    del lu_up
-                    lu_dn, sym_dn = factor(Hkdn, 1, check_symmetric=True)
-                    Gd_ji = _selected_block(lu_dn, orb_j_eff, orb_i_eff, rhs_batch)
-                    Gd_ij = Gd_ji.T if sym_dn else _selected_block(lu_dn, orb_i_eff, orb_j_eff, rhs_batch)
-                    del lu_dn
-                    x_up = _times_sparse(Gu_ij, Delta_j_z)       # G^up_ij Delta_j
-                    y_dn = _times_sparse(Gd_ji, Delta_i_z)       # G^dn_ji Delta_i
-                    x_dn = _times_sparse(Gd_ij, Delta_j_z)
-                    y_up = _times_sparse(Gu_ji, Delta_i_z)
+                if longitudinal:
+                    x_dn = _times_sparse(Gd_ji.T, Delta_j_z)
+                    y_up = _times_sparse(Cu[orb_j_eff, :], Delta_i_z)
                     P_kernels[ik, ie] = p * w_array[ie] * 0.5 * (np.sum(x_up * y_up.T)
                                                                 + np.sum(x_dn * y_dn.T))
-                    if lp_orb:
-                        orb_contribution = lp_orbital_contribution(Gu_ij, Gd_ji, *lp_fields)
-                contribution = x_up * y_dn.T
+                Xk = (Hkup - Hkdn).tocsr()
+                VR = _rest_field(Xk, _embed(Delta_i_z, orb_i_eff, n), _embed(Delta_j_z, orb_j_eff, n),
+                                 (reg_i, reg_j), n, projection, atom_of)
+                sum_terms += kw[ik] * p * w_array[ie] * np.array(_sum_rule_traces(
+                    Cu, Cd, cols_i, Delta_i_z, _embed(Delta_j_z, orb_j_eff, n), VR))
+                del Cs, Cu, Cd
+            elif not longitudinal and lp_orb:
+                lu_up = factor(Hkup, 0)
+                Gu_ij = _selected_block(lu_up, orb_i_eff, orb_j_eff, rhs_batch)
+                del lu_up
+                lu_dn = factor(Hkdn, 1)
+                Gd_ji = _selected_block(lu_dn, orb_j_eff, orb_i_eff, rhs_batch)
+                del lu_dn
+                x_up = _times_sparse(Gu_ij, Delta_j_z)
+                y_dn = _times_sparse(Gd_ji, Delta_i_z)
+                orb_contribution = lp_orbital_contribution(Gu_ij, Gd_ji, *lp_fields)
+            elif not longitudinal:
+                lu_up = factor(Hkup, 0)
+                x_up = _selected_product(lu_up, orb_i_eff, orb_j_eff, Delta_j_z, rhs_batch)
+                del lu_up
+                lu_dn = factor(Hkdn, 1)
+                y_dn = _selected_product(lu_dn, orb_j_eff, orb_i_eff, Delta_i_z, rhs_batch)
+                del lu_dn
+            else:
+                # Raw blocks G_ij (columns of j) instead of G_ij Delta_j: same number of
+                # right-hand sides. G_ji = G_ij^T when A is complex symmetric.
+                lu_up, sym_up = factor(Hkup, 0, check_symmetric=True)
+                Gu_ij = _selected_block(lu_up, orb_i_eff, orb_j_eff, rhs_batch)
+                Gu_ji = Gu_ij.T if sym_up else _selected_block(lu_up, orb_j_eff, orb_i_eff, rhs_batch)
+                del lu_up
+                lu_dn, sym_dn = factor(Hkdn, 1, check_symmetric=True)
+                Gd_ji = _selected_block(lu_dn, orb_j_eff, orb_i_eff, rhs_batch)
+                Gd_ij = Gd_ji.T if sym_dn else _selected_block(lu_dn, orb_i_eff, orb_j_eff, rhs_batch)
+                del lu_dn
+                x_up = _times_sparse(Gu_ij, Delta_j_z)       # G^up_ij Delta_j
+                y_dn = _times_sparse(Gd_ji, Delta_i_z)       # G^dn_ji Delta_i
+                x_dn = _times_sparse(Gd_ij, Delta_j_z)
+                y_up = _times_sparse(Gu_ji, Delta_i_z)
+                P_kernels[ik, ie] = p * w_array[ie] * 0.5 * (np.sum(x_up * y_up.T)
+                                                            + np.sum(x_dn * y_dn.T))
+                if lp_orb:
+                    orb_contribution = lp_orbital_contribution(Gu_ij, Gd_ji, *lp_fields)
+            contribution = x_up * y_dn.T
             weighted = p * w_array[ie]
             # integrate kernenls
             kernels[ik, ie] = weighted * contribution.sum()
@@ -1077,8 +939,6 @@ def calculate_exchange(
     J_k = 1000.0 * np.imag(kernels.sum(axis=1))         # meV per k point
     J = float(np.dot(kw, J_k))
     J_orb = 1000.0 * orb_integrated.imag if orbital_resolved else None
-    if longitudinal and P_kernels is None:                # rkky: one propagator, P = J
-        P_kernels = kernels.copy()
     P = (float(np.dot(kw, 1000.0 * np.imag(P_kernels.sum(axis=1))))
          if P_kernels is not None else None)
     result = ExchangeResult(
@@ -1091,7 +951,7 @@ def calculate_exchange(
         class_names_i=names_i if class_kernels is not None else None,
         class_names_j=names_j if class_kernels is not None else None,
         P_meV=P, weighted_P_kernel_kE=P_kernels,
-        vertex=projection if vertex_projection else None,
+        vertex_projection=projection if vertex_projection else None,
         support_i=np.array(orb_i_eff) if regions is not None else None,
         support_j=np.array(orb_j_eff) if regions is not None else None,
         sum_rule=_sum_rule_dict(sum_terms))
@@ -1104,7 +964,7 @@ def calculate_exchange(
 
 
 # ============================================================================
-# Kernels of the superposition methods (rkky_sup, liechtenstein_sup)
+# Kernels of the superposition methods (rkky, liechtenstein_sup)
 # ============================================================================
 # ===========================================================================
 # Vertex models of the single-defect methods (printed in every run)
@@ -1117,7 +977,7 @@ def calculate_exchange(
 #   'own':    the defect's own single-defect splitting s_i Delta_i on region i (independent
 #             insertions, the vertex of textbook RKKY, J_sd S_i . s(r_i)). In a second-order
 #             theory the field of each insertion belongs to it, so this is the natural vertex
-#             of rkky / rkky_sup; 'region' there is the weak-field limit of liechtenstein_sup
+#             of rkky; 'region' there is the weak-field limit of liechtenstein_sup
 #             (and of the DFT LKAG definition) and counts the partner's tail as pair exchange.
 # Both give the exact theta_i theta_j coefficient of their own model; they differ in the model.
 VERTEX_MODELS = {
@@ -1126,7 +986,7 @@ VERTEX_MODELS = {
     "own": ("own single-defect splitting of each defect on its region (independent "
             "insertions); the partner's tail is not rotated"),
 }
-_SECOND_ORDER = ("rkky", "rkky_sup")
+_SECOND_ORDER = ("rkky",)
 _LKAG_LIKE = ("liechtenstein_sup", "frozen_sup")
 
 _WARNED = set()
@@ -1138,28 +998,28 @@ def _warn_once(message: str, stacklevel: int = 3) -> None:
         _WARNED.add(message)
         warnings.warn(message, stacklevel=stacklevel)
 
-def vertex_model(method: str, vertices: str):
+def vertex_model(method: str, vertex_field: str):
     """(description, warning or None) of the vertex choice of a single-defect method.
     The warning says when the choice is not the most physical one for that method."""
-    desc = VERTEX_MODELS[vertices]
+    desc = VERTEX_MODELS[vertex_field]
     warn = None
-    if method in _SECOND_ORDER and vertices == "region":
-        warn = (f"{method} with vertices='region': the tail of defect j inside region i rotates "
+    if method in _SECOND_ORDER and vertex_field == "region":
+        warn = (f"{method} with vertex_field='region': the tail of defect j inside region i rotates "
                 "with i, so part of j's own polarization is counted as pair exchange. This keeps "
                 f"{method} the weak-field limit of liechtenstein_sup / the DFT LKAG definition; the "
-                "textbook RKKY vertex (independent insertions) is vertices='own'.")
-    elif method in _LKAG_LIKE and vertices == "own":
-        warn = (f"{method} with vertices='own': only the defect's own single-defect field rotates; "
+                "textbook RKKY vertex (independent insertions) is vertex_field='own'.")
+    elif method in _LKAG_LIKE and vertex_field == "own":
+        warn = (f"{method} with vertex_field='own': only the defect's own single-defect field rotates; "
                 "the partner's tail inside the region stays collinear in G_up, G_dn. LKAG rotates "
-                "the total local field (vertices='region', as the two-defect DFT device).")
+                "the total local field (vertex_field='region', as the two-defect DFT device).")
     return desc, warn
 
 def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, contour_weights,
                              prefactor=-1.0 / (2 * np.pi), lead_eta: float = 1e-5,
-                             vertex_downfold: str = "linear", orbital_resolved: bool = False,
+                             orbital_resolved: bool = False,
                              verbose: bool = False, calculation_folder=None,
                              results_name: Optional[str] = None, write_results: bool = False,
-                             comm=None, vertices: Optional[str] = None,
+                             comm=None, vertex_field: Optional[str] = None,
                              internal_checks: bool = False, solver: str = "sparse",
                              orbital_kernel: str = "full", self_energy_mode: str = "compute",
                              header=None, longitudinal: bool = False,
@@ -1172,30 +1032,30 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     solved with one sparse LU per spin and energy (solver='sparse') on the columns of the
     vertex orbitals only.
     longitudinal    : liechtenstein_sup: also integrate the same-spin kernel P
-                      (result.P_meV); rkky_sup: P = J (one propagator).
+                      (result.P_meV); rkky: P = J (one propagator).
 
     Same kernel and conventions as calculate_exchange:
         K(z) = Tr[Delta_i G0_ij Delta_j G0_ji]         rkky       (pristine host, no adatom term)
-        K(z) = Tr[Delta_i G_ij Delta_j G_ji]           rkky_sup   (G = G_V, spin-averaged)
         K(z) = Tr[Delta_i G_up_ij Delta_j G_dn_ji]     liechtenstein_sup
         J    = 1000 * Im sum_z s_i s_j * prefactor * w(z) * K(z)   [meV]
     s_i s_j = -1 for a system built with reference='AFM' (signed vertices of the
     reversed defect j), +1 otherwise: J = (E_FM - E_AFM)/2 from both references.
-    vertices        : every method; None -> the builder's choice. 'region' (default): total
+    vertex_field    : every method; None -> the builder's choice. 'region' (default): total
                       Delta of the superposed state in each (disjoint) region; 'own': own Delta
                       of each single-defect file (see vertex_model; a description is printed in
                       every run header and, when the choice is not the most physical for the
                       method, a warning is given once per session).
-    vertex_downfold : rkky_sup with downfolded adatoms: 'linear' (default) is the adatom vertex
-                      that belongs to a second-order expansion (exact rewriting of the explicit-
-                      adatom kernel); 'full' (Sigma_up - Sigma_dn) adds O(Delta^3) terms beyond
-                      the order of the method and gives a warning. liechtenstein_sup always uses
-                      'full' (exact); rkky has no adatom term (G0 does not couple the adatom).
+    Folded adatoms (system built with downfold=True): the vertex of the adatom's defect holds
+    Sigma_A^up - Sigma_A^dn on the carbons it couples to, energy dependent (exact Loewdin folding):
+    liechtenstein_sup (reference G with (Sigma_up, Sigma_dn), exact) and rkky (reference G0; the
+    vertex is then the s-d coupling of the adatom, Schrieffer-Wolff). A system built with
+    downfold=False has no adatom (rkky only): the vertex is the carbon splitting of the
+    single-defect file.
     comm            : optional MPI communicator; energies are distributed.
     verbose         : True -> setup and result sections (rank 0); 2 -> also one
                       line per contour energy.
-    internal_checks : also accept 'rkky' (pristine G0), used by the tests to
-                      cross-check PristineTiled.
+    internal_checks : also accept 'rkky' (pristine G0) on a hand-built Device, used by
+                      the tests.
     solver          : 'sparse' (default; sparse LU of A0 - U per energy, right-hand
                       sides on the vertex orbitals) or 'dyson' (dense Dyson solve on
                       the region R). Both give the same G.
@@ -1208,39 +1068,32 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     Vertex projection (project_vertices): with 'lp' system.loc are the supports (region +
     one bond shell) and the orbital-resolved arrays are on the regions (orbital LP vertices,
     lp_orbital_contribution; the folded adatom term is added to the field rows per energy).
-    sum_rule_check  : vertices='region': K_i (region i rotated alone; LKAG: Tr[(G^up - G^dn)
+    sum_rule_check  : vertex_field='region': K_i (region i rotated alone; LKAG: Tr[(G^up - G^dn)
                       V_i] - Tr[V_i G^up V_i G^dn], second order: Tr[V_i G X G] - Tr[V_i G V_i G]
                       with X the vertex field on R) and K_iR (coupling of i to the rest of R) in
-                      result.sum_rule; violation = K_i - K_ij - K_iR (0 for vertex='lp').
+                      result.sum_rule; violation = K_i - K_ij - K_iR (0 for vertex_projection='lp').
     """
 
     method = ojd._method(method, internal_checks=internal_checks)
-    if vertex_downfold not in ("linear", "full"):
-        raise ValueError("vertex_downfold must be 'linear' or 'full'")
-    if vertices is None:
-        vertices = system.info.get("vertices", "region")
-    if vertices not in ("own", "region"):
-        raise ValueError("vertices must be 'own' or 'region'")
-    vdesc, vwarn = vertex_model(method, vertices)
+    if vertex_field is None:
+        vertex_field = system.info.get("vertices", "region")
+    if vertex_field not in ("own", "region"):
+        raise ValueError("vertex_field must be 'own' or 'region'")
+    vdesc, vwarn = vertex_model(method, vertex_field)
     if vwarn:
         _warn_once(vwarn)
-    if method == "rkky_sup" and vertex_downfold == "full" and system.adatoms:
-        _warn_once("rkky_sup with vertex_downfold='full': Sigma_A^up - Sigma_A^dn contains "
-                   "O(Delta^3) terms while rkky_sup is second order in Delta (G_V has no spin "
-                   "splitting); the consistent vertex is 'linear' (exact at second order, the "
-                   "delta_scale -> 0 limit of liechtenstein_sup).")
-    use_total = vertices == "region"
+    use_total = vertex_field == "region"
     vd = system.vertex_data
     projection = vd.get("vertex", "block")
-    recs = vd.get(vertices) if projection == "lp" else None
+    recs = vd.get(vertex_field) if projection == "lp" else None
     regions_loc = system.regions
     lp_orb = bool(orbital_resolved and recs is not None)
     if sum_rule_check and not use_total:
-        raise ValueError("sum_rule_check needs vertices='region' (the own vertices do not "
+        raise ValueError("sum_rule_check needs vertex_field='region' (the own vertices do not "
                          "partition the field of the pair)")
     if use_total and system.info.get("vertex_overlap_orbitals", 0):
-        raise ValueError(f"{method} with vertices='region' requires disjoint vertex "
-                         "regions; reduce radius or use vertices='own'")
+        raise ValueError(f"{method} with vertex_field='region' requires disjoint vertex "
+                         "regions; reduce radius or use vertex_field='own'")
     if solver not in ("sparse", "dyson"):
         raise ValueError("solver must be 'sparse' or 'dyson'")
     if orbital_kernel not in ("full", "classes", "none"):
@@ -1292,15 +1145,12 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     else:
         sdev = ojd._SparseDevice(system)
 
-    full_ad = method == "liechtenstein_sup" or vertex_downfold == "full"
+    # folded adatom term of the vertex: Sigma_A^up - Sigma_A^dn (rkky, liechtenstein_sup); its
+    # linear part for the internal rkky_sup check (lambda -> 0 limit of liechtenstein_sup)
+    full_ad = method != "rkky_sup"
 
     def vertex(k, z):
-        # rkky: bare G0 has no carbon-adatom coupling, so the second-order kernel has no
-        # adatom part (the adatom acts only through Delta_CC of its single-defect file).
-        # rkky_sup: first order in the adatom splitting ('linear', exact at second order).
-        # liechtenstein_sup: Sigma_A^up - Sigma_A^dn (all orders, exact).
-        return dyson_vertex(system, k, z, total=use_total, full=full_ad,
-                            adatoms=method != "rkky")
+        return dyson_vertex(system, k, z, total=use_total, full=full_ad)
 
     nR_ = len(R)
     if sum_rule_check:
@@ -1309,7 +1159,7 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     def field_R(z):
         """Vertex field on R: static superposed splitting + the folded adatom terms."""
         X = X_static
-        for ad in (system.adatoms if method != "rkky" else ()):
+        for ad in system.adatoms:
             corr = ad.vertex_full(z) if full_ad else ad.vertex_linear(z)
             rr, cc = np.meshgrid(ad.c_loc, ad.c_loc, indexing="ij")
             X = X + sparse.coo_matrix((corr.ravel(), (rr.ravel(), cc.ravel())), shape=(nR_, nR_))
@@ -1383,9 +1233,6 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
     import time
     t_start = time.perf_counter()
     if verbose and rank == 0:
-        vert = f"vertices='{vertices}'"
-        if method == "rkky_sup" and system.adatoms:
-            vert += f", vertex_downfold='{vertex_downfold}'"
         rows = [("Transport axis", f"{'ABC'.index(system.semi_L[1])} (open, electrodes "
                                    f"{system.semi_L} / {system.semi_R})"),
                 ("k points", "Gamma only (1)"),
@@ -1399,9 +1246,11 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
                 ("Vertex model", vdesc),
                 ("Vertex projection", _projection_text(projection, system.info.get("surface_share"))),
                 ("Folded adatoms", f"{len(system.adatoms)}" + (
-                    " (rkky: not in G0, no adatom vertex term)" if method == "rkky" and system.adatoms
-                    else ", vertex Sigma_up - Sigma_dn (exact)" if method == "liechtenstein_sup" and system.adatoms
-                    else f", vertex '{vertex_downfold}'" if system.adatoms else "")),
+                    "" if not system.adatoms else
+                    " (downfold=False: removed, vertex = carbon splitting)" if not system.adatoms
+                    else " (not in G0; vertex Sigma_up - Sigma_dn on the carbons: s-d coupling)" if method == "rkky"
+                    else ", reference Sigma_A[H_avg], vertex linear in Delta" if method == "rkky_sup"
+                    else ", vertex Sigma_up - Sigma_dn (exact)")),
                 ("Contour energies", f"{len(z_array)}" + (f" on {size} ranks" if size > 1 else "")),
                 ("Self-energies", self_energy_mode),
                 ("Prefactor", f"{complex(prefactor).real:.6f}"
@@ -1412,7 +1261,7 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
         if ref != "FM" and not any(lab == "Reference" for lab, _ in (header or [])):
             rows.insert(0, ("Reference", f"{ref}, (s_i, s_j) = {signs}: signed vertices, kernel "
                                          f"multiplied by s_i s_j = {signs[0] * signs[1]:+d}"))
-        print_exchange_header(f"{method} ({vert})", rows, header)
+        print_exchange_header(f"{method} (vertex_field='{vertex_field}')", rows, header)
 
     for ie in range(rank, len(z_array), size):
         z = z_array[ie]
@@ -1432,11 +1281,11 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
                 CR[0], CR[1], li, Di, Vj_R, VR,
                 X=None if method == "liechtenstein_sup" else Xz))
         if lp_orb:                             # orbital LP vertices on the regions
-            fi, fj = (_dyson_fields(system, k, z, recs[k], full_ad, method != "rkky")
+            fi, fj = (_dyson_fields(system, k, z, recs[k], full_ad)
                       for k in (0, 1))
             contribution = lp_orbital_contribution(G_ij, G_ji, fi, fj)
         if P_kernels is not None:
-            if G_ji_up is None:                # rkky_sup: one propagator, P = J
+            if G_ji_up is None:                # rkky, rkky_sup: one propagator, P = J
                 P_kernels[0, ie] = kernels[0, ie]
             else:                              # (K_upup + K_dndn) / 2
                 y_up = np.asarray(G_ji_up @ Di)
@@ -1491,7 +1340,7 @@ def calculate_exchange_dyson(system: ojd.DysonSystem, method: str, energies, con
         k_weights=np.ones(1), energies=z_array, contour_weights=w_array,
         weighted_kernel_kE=kernels, J_orb_meV=(1000.0 * orb_int.imag if orbital_resolved else None),
         prefactor=p, orb_i=R[ri].copy(), orb_j=R[rj].copy(),
-        vertex=projection, support_i=R[li].copy(), support_j=R[lj].copy(), sum_rule=sr,
+        vertex_projection=projection, support_i=R[li].copy(), support_j=R[lj].copy(), sum_rule=sr,
         weighted_orbital_kernel_kE=orb_k, distance=system.anchor_distance,
         weighted_class_kernel_kE=cls_k,
         class_names_i=names_i if cls_k is not None else None,
@@ -1515,12 +1364,12 @@ def _projection_text(projection: str, share=None) -> str:
     return t
 
 
-def _dyson_fields(system, k: int, z, rec: dict, full: bool, adatoms: bool = True):
+def _dyson_fields(system, k: int, z, rec: dict, full: bool):
     """(Xr, Xc, pos) of the LP vertex of defect k at energy z: the static field rows of
     project_vertices plus the folded adatom term (on carbons inside the region)."""
     Xr, Xc = rec["Xr"], rec["Xc"]
     region, support = rec["region"], rec["support"]
-    for ad in (system.adatoms if adatoms else ()):
+    for ad in system.adatoms:
         if ad.owner != k:
             continue
         corr = ad.vertex_full(z) if full else ad.vertex_linear(z)
@@ -1532,22 +1381,20 @@ def _dyson_fields(system, k: int, z, rec: dict, full: bool, adatoms: bool = True
     return sparse.csr_matrix(Xr), sparse.csr_matrix(Xc), rec["pos"]
 
 
-def dyson_vertex(system: ojd.DysonSystem, k: int, z, total: bool = True, full: bool = True,
-                 adatoms: bool = True):
+def dyson_vertex(system: ojd.DysonSystem, k: int, z, total: bool = True, full: bool = True):
     """Vertex Delta_k(z) of defect k (0 = i, 1 = j) of a superposition, sparse, on its
     vertex orbitals: the static block (total Delta of the region, or the own Delta of the
-    single-defect file) plus, for downfolded adatoms (adatoms=True), the energy-dependent
+    single-defect file) plus, for downfolded adatoms (built with downfold=True), the energy-dependent
     adatom term on the carbons they couple to. With P = H_CA - z S_CA, R = H_AC - z S_AC,
     g = (z S_AA - H_AA)^-1 the explicit-adatom vertex folds exactly into
         'full'   Sigma_A^up - Sigma_A^dn = P_up g_up R_up - P_dn g_dn R_dn  (LKAG, G_up/G_dn),
         'linear' dCA g R + P g dAC + P g dAA g R  (spin-averaged P, g, R; d = up - dn blocks):
                  the first-order part, which is what a second-order expansion around G_V
-                 contains (rkky_sup).
-    adatoms=False: static block only (rkky: G0 does not couple the adatom)."""
+                 contains (weak-field analysis; internal rkky_sup check)."""
     static = system.vertex_total[k] if total else system.vertex_own[k]
     D = sparse.csr_matrix(static, dtype=complex)
     loc = system.loc[k]
-    for ad in (system.adatoms if adatoms else ()):
+    for ad in system.adatoms:
         if ad.owner != k:
             continue
         corr = ad.vertex_full(z) if full else ad.vertex_linear(z)
@@ -1785,7 +1632,7 @@ def calculate_frozen_energy(H_ref, Delta_i, orb_i, Delta_j, orb_j, energies, con
 
 def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_weights,
                                   region: str = "j", n_angles: int = 8, lead_eta: float = 1e-5,
-                                  vertices: Optional[str] = None, comm=None, verbose=False,
+                                  vertex_field: Optional[str] = None, comm=None, verbose=False,
                                   header=None) -> FrozenResult:
     """Frozen-potential rotation of region i or j of a superposition (method 'frozen_sup';
     same reference, Dyson solver and vertices as 'liechtenstein_sup', downfolded adatoms
@@ -1793,9 +1640,9 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
     import time
     if region not in ("i", "j"):
         raise ValueError("region must be 'i' or 'j'")
-    if vertices is None:
-        vertices = system.info.get("vertices", "region")
-    vdesc, vwarn = vertex_model("frozen_sup", vertices)
+    if vertex_field is None:
+        vertex_field = system.info.get("vertices", "region")
+    vdesc, vwarn = vertex_model("frozen_sup", vertex_field)
     if vwarn:
         _warn_once(vwarn)
     z_array = np.asarray(energies, dtype=complex)
@@ -1816,7 +1663,7 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
     sdev = ojd._SparseDevice(system)
     rank = comm.Get_rank() if comm is not None else 0
     if verbose and rank == 0:
-        rows = [("Rotated region", f"{region} ({len(Vr)} vertex orbitals, vertices='{vertices}')"),
+        rows = [("Rotated region", f"{region} ({len(Vr)} vertex orbitals, vertex_field='{vertex_field}')"),
                 ("Vertex model", vdesc),
                 ("Angles", f"{n_angles} in (0, pi), torque + sine transform"),
                 ("Reference", f"{system.info.get('reference', 'FM')}, c0 = {c0:+d}"),
@@ -1828,7 +1675,7 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
         A0 = (z * Sm - Hm - ojd._lead_embedding(n, leads(z, k0, 0))).tocsc()
         return [ojd._columns((A0 - sdev.U(z, s_)).tocsc(), Vr, n)[Vr, :] for s_ in (0, 1)]
 
-    vfun = lambda z: dyson_vertex(system, kr, z, total=vertices == "region", full=True).toarray()
+    vfun = lambda z: dyson_vertex(system, kr, z, total=vertex_field == "region", full=True).toarray()
     res = _frozen_run(blocks, vfun, z_array, w_array, n_angles, comm, verbose, "frozen_sup")
     if res is None:
         return None
@@ -1864,15 +1711,15 @@ def calculate_frozen_energy_dyson(system: ojd.DysonSystem, energies, contour_wei
 # the device, the other ranks receive it by broadcast and read no file; errors on rank 0
 # are raised on every rank. Contour energies are shared by the ranks, BLAS threads are
 # limited per rank (blas_threads); rank 0 writes the results and returns the run.
-# Notes on the reference: rkky and rkky_sup are second order in Delta; with 'own' vertices
-# they do not depend on the reference, with 'region' vertices only through the sign of the
+# Notes on the reference: rkky is second order in Delta; with 'own' vertices
+# it does not depend on the reference, with 'region' vertices only through the sign of the
 # partner's tail in each region; for adatoms on opposite sublattices at short distance the FM
 # superposition can put an antibonding spin-up level above E_F (H0-H1 at 19.9 Ang:
 # lkag_sup FM -7.76, AFM +13.00, DFT +14.12 meV): check each reference before combining.
 # method -> builder. The first four compute J; 'frozen' / 'frozen_sup' compute the
 # frozen-potential energy curve of a finite rotation with the reference of 'liechtenstein' /
 # 'liechtenstein_sup'.
-METHODS = {"rkky": "SuperpositionDyson", "rkky_sup": "SuperpositionDyson",
+METHODS = {"rkky": "SuperpositionDyson",
            "liechtenstein_sup": "SuperpositionDyson", "liechtenstein": "DFTDevice",
            "frozen": "DFTDevice", "frozen_sup": "SuperpositionDyson"}
 FROZEN_METHODS = {"frozen": "liechtenstein", "frozen_sup": "liechtenstein_sup"}
@@ -1884,8 +1731,8 @@ DEFAULT_PREFACTOR = {m: -1.0 / (2 * np.pi) for m in METHODS}
 
 # Methods with a magnetic reference ('FM', 'AFM' or 'both'): the two-defect DFT file
 # (liechtenstein) or the superposition with defect j reversed (the sup methods).
-REFERENCE_METHODS = ("liechtenstein", "liechtenstein_sup", "rkky", "rkky_sup", "frozen", "frozen_sup")
-SINGLE_DEFECT_METHODS = ("rkky", "rkky_sup", "liechtenstein_sup", "frozen_sup")
+REFERENCE_METHODS = ("liechtenstein", "liechtenstein_sup", "rkky", "frozen", "frozen_sup")
+SINGLE_DEFECT_METHODS = ("rkky", "liechtenstein_sup", "frozen_sup")
 
 _DEFAULT_REGION = {m: "disjoint" for m in METHODS}
 
@@ -1935,7 +1782,7 @@ def _lieb_dft_reference(inputs, defect_i, defect_j, n_dist, defect_type, adatom_
 def load_inputs(inputs) -> dict:
     """Read the file list from a .py / .json file or a dict.
 
-    Keys: DEFECT_FILES (required), PRISTINE_FILE, DEVICE_FILES, system_name.
+    Keys: PRISTINE_FILE, DEVICE_FILES, DEFECT_FILES (only for rkky / liechtenstein_sup / lambda_scan), system_name.
     """
     if isinstance(inputs, dict):
         data = dict(inputs)
@@ -1947,8 +1794,9 @@ def load_inputs(inputs) -> dict:
             data = json.loads(path.read_text())
         else:
             data = {k: v for k, v in runpy.run_path(str(path)).items() if not k.startswith("__")}
-    if "DEFECT_FILES" not in data:
-        raise ValueError("The input file must define DEFECT_FILES = {label: file, ...}")
+    # DEFECT_FILES is needed only by the methods built from single-defect files (rkky, liechtenstein_sup,
+    # lambda_scan); the DFT-device methods read PRISTINE_FILE and DEVICE_FILES only
+    data.setdefault("DEFECT_FILES", {})
     return data
 
 def read_contour(cc_file) -> dict:
@@ -1963,7 +1811,7 @@ def read_contour(cc_file) -> dict:
                 W_real=W.real, W_imag=W.imag, source="arrays")
 
 def _default_results_name(method, defect_i, defect_j, n_dist, downfold, region, radius,
-                          vertices, frozen_region="j"):
+                          vertex_field, frozen_region="j"):
     name = f"Results_{defect_i}_{defect_j}_n{n_dist}"
     if region == "radius":
         name += f"_R{radius:.2f}"
@@ -1972,7 +1820,7 @@ def _default_results_name(method, defect_i, defect_j, n_dist, downfold, region, 
     elif region == "disjoint":
         name += f"_disjoint"
     if method in SINGLE_DEFECT_METHODS:
-        name += f"_{vertices}"
+        name += f"_{vertex_field}"
     if method in FROZEN_METHODS:
         name += f"_rot{frozen_region}"
     if downfold:
@@ -2050,7 +1898,7 @@ def _block_entry(D, region, X=None, tol: float = 1e-8) -> dict:
                 pos=np.arange(len(region)), Xr=None, Xc=None, share=share)
 
 
-def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e-8):
+def project_vertices(obj, builder_name: str, vertex_projection: str = "lp", tol: float = 1e-8):
     """Apply the vertex projection (oj_device.VERTEX_MODES) to a built object, in place.
 
     The builders produce 'block' vertices on disjoint regions; this step turns them into
@@ -2063,11 +1911,11 @@ def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e
       SuperpositionDyson  X = static superposed splitting on R ('region' vertices) or the own
                           splitting of each defect ('own'); folded adatom terms lie inside their
                           region and are added per energy (folding and LP commute)
-      PeriodicDFT         done by the builder (vertex=...), nothing here
+      PeriodicDFT         done by the builder (vertex_projection=...), nothing here
     tol: |X_ab| <= tol (eV) is not counted as a bond (support size)."""
-    vertex = ojd.check_vertex(vertex)
-    if builder_name == "PeriodicDFT":
-        return obj
+    vertex = ojd.check_vertex(vertex_projection)
+    if builder_name == "PeriodicDFT" or obj.vertex_data.get("vertex") == vertex:
+        return obj                              # periodic: done by the builder; or already projected
     vd = obj.vertex_data
     g = obj.H.geometry
     if builder_name == "SuperpositionDyson":
@@ -2085,8 +1933,8 @@ def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e
                 raise ValueError("vertex='atomic' is not available with downfolded adatoms "
                                  "(set downfold=False explicitly)")
             atoms = [g.o2a(obj.R[l]) for l in regions]
-            obj.vertex_own = [ojd.onsite_vertex(V, a) for V, a in zip(obj.vertex_own, atoms)]
-            obj.vertex_total = [ojd.onsite_vertex(V, a) for V, a in zip(obj.vertex_total, atoms)]
+            obj.vertex_own = [ojd.atomic_vertex(V, a) for V, a in zip(obj.vertex_own, atoms)]
+            obj.vertex_total = [ojd.atomic_vertex(V, a) for V, a in zip(obj.vertex_total, atoms)]
         if vertex in ("block", "atomic"):
             vd["region"] = [_block_entry(D, r, X, tol) for D, r in zip(obj.vertex_total, regions)]
             vd["own"] = [_block_entry(D, r, M if M is not None else None, tol) for D, r, M in
@@ -2110,7 +1958,7 @@ def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e
     if builder_name not in ("DFTDevice",):
         if vertex == "lp":
             raise ValueError(f"vertex='lp' is not available for {builder_name} (no device "
-                             "exchange field); use vertex='block'")
+                             "exchange field); use vertex_projection='block'")
     if "block_sets" not in vd:
         vd["block_sets"] = {m: (list(Ds), list(os_)) for m, (Ds, os_) in obj.vertex_sets.items()}
         vd["block_default"] = (list(obj.Deltas), list(obj.orbs))
@@ -2132,7 +1980,7 @@ def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e
         if vertex == "lp":
             recs = [ojd.lp_vertex(X, o, tol=tol) for o in os_]
         elif vertex == "atomic":
-            recs = [_block_entry(ojd.onsite_vertex(D, g.o2a(np.asarray(o))), o, X, tol)
+            recs = [_block_entry(ojd.atomic_vertex(D, g.o2a(np.asarray(o))), o, X, tol)
                     for D, o in zip(Ds, os_)]
         else:
             recs = [_block_entry(D, o, X, tol) for D, o in zip(Ds, os_)]
@@ -2146,14 +1994,10 @@ def project_vertices(obj, builder_name: str, vertex: str = "lp", tol: float = 1e
     return obj
 
 
-def _onsite_vertices(obj, builder_name: str) -> None:
-    """Old name of project_vertices(obj, builder_name, 'atomic')."""
-    project_vertices(obj, builder_name, "atomic")
-
 @dataclass(eq=False)
 class ReferenceRuns:
     """run_exchange(..., reference='both'): two independent runs of one pair, from the FM
-    and from the AFM reference (liechtenstein / frozen: FM and AFM DFT files; rkky_sup,
+    and from the AFM reference (liechtenstein / frozen: FM and AFM DFT files; rkky,
     liechtenstein_sup, frozen_sup: superposition with defect j reversed). Each J follows
     J = (E_FM - E_AFM)/2 (the AFM kernel sign is already flipped).
 
@@ -2196,7 +2040,7 @@ class ExchangeRun:
     config: dict
     result: "ExchangeResult"
     results_dir: Path
-    obj: object                 # Device (PristineTiled / DFTDevice) or DysonSystem
+    obj: object                 # Device (DFTDevice) or DysonSystem (SuperpositionDyson)
     builder: object
     H_0: object
     contour: dict
@@ -2209,12 +2053,22 @@ class ExchangeRun:
         return float(self.result.J_meV)
 
     @property
+    def fermi(self):
+        """FermiReport of the run: contour end mu and the in-gap check (None for old runs)."""
+        return self.info.get("fermi")
+
+    @property
+    def mu(self) -> float:
+        """Contour end (eV, device frame; electrode Fermi level = 0)."""
+        return float(self.config.get("mu_eV", 0.0))
+
+    @property
     def H(self):
         """Device Hamiltonian whose geometry the orbitals refer to."""
         return self.obj.H
 
     def regions(self):
-        """Device orbitals of the two vertex regions. With vertex='lp' the vertices live on
+        """Device orbitals of the two vertex regions. With vertex_projection='lp' the vertices live on
         their supports (run.vertices()[1]: region + one bond shell)."""
         obj = self.obj
         if self.config["builder"] == "SuperpositionDyson":
@@ -2227,7 +2081,7 @@ class ExchangeRun:
     def vertices(self):
         """(Deltas, orbs) used by this run (static part for the Dyson methods)."""
         if self.config["builder"] == "SuperpositionDyson":
-            total = self.config["vertices"] == "region"
+            total = self.config.get("vertex_field", self.config.get("vertices", "region")) == "region"
             static = self.obj.vertex_total if total else self.obj.vertex_own
             return [sps.csr_matrix(D) for D in static], list(self.obj.orbs)
         return self.obj.vertices(FROZEN_METHODS.get(self.method, self.method))
@@ -2237,9 +2091,13 @@ class ExchangeRun:
         lines = [f"method {self.method} ({c['builder']}): J = {self.J_meV:.6f} meV",
                  f"  defects {c['defect_i']} - {c['defect_j']}, n_dist {c['n_dist']}, "
                  f"distance {self.obj.anchor_distance:.3f} Ang (anchors)",
-                 f"  basis {c['basis']}, region {c['region']}, vertex {c.get('vertex', 'block')}, "
+                 f"  basis {c['basis']}, region {c['region']}, vertex {c.get('vertex_projection', c.get('vertex', 'block'))}, "
                  f"downfold {c['downfold']}, prefactor {c['prefactor']:.6f}",
                  f"  results: {self.results_dir}"]
+        if "mu_eV" in c:
+            ch = c.get("chemical_potential") or {}
+            lines.insert(3, f"  contour end mu = {c['mu_eV']:+.4f} eV ({ch.get('source', '?')})"
+                            + ("" if ch.get("ok", True) else ", in-gap check FAILED"))
         if c.get("reference", "FM") != "FM":
             lines.insert(3, f"  magnetic reference {c.get('reference_used', c['reference'])}"
                             f" (requested {c['reference']}, s_i, s_j = {tuple(c.get('spin_signs', (1, 1)))})")
@@ -2255,8 +2113,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                  N_imp: Optional[int] = None, N_buffer: int = 1,
                  adatom_species: str = "H", defect_type: str = "adatom", Z=5,
                  downfold: Optional[bool] = None, region: Optional[str] = None, radius: float = 7.5,
-                 vertices: str = "region",
-                 vertex_downfold: str = "linear", prefactor: Optional[float] = None,
+                 vertex_field: str = "region",
+                 prefactor: Optional[float] = None,
                  align: str = "vb", nk=(1, 0, 0), lead_eta: float = 1e-5,
                  self_energy_mode: str = "compute", orbital_resolved: bool = True,
                  write_results: bool = True, verbose: bool = True,
@@ -2269,10 +2127,13 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                  region_assign: Optional[str] = None, region_weight: str = "delta",
                  region_wmin: float = 1e-3, mulliken_column: int = 2,
                  reference: str = "FM", periodic: bool = False, time_reversal: bool = True,
-                 kgrid=None, vertex: str = "lp", temperature_check: str = "error",
+                 kgrid=None, vertex_projection: str = "lp", temperature_check: str = "error",
                  temperature_tol: float = 1.0, fsm_correction: bool = True,
                  longitudinal: bool = False, frozen_region: str = "j", n_angles: int = 8,
-                 cell_resolved: bool = False, sum_rule_check: bool = False, **removed):
+                 cell_resolved: bool = False, sum_rule_check: bool = False,
+                 mu="auto", mu_tol: float = 0.05, in_gap_check: str = "error",
+                 mu_margin: Optional[float] = None, edge_margin: float = 0.03,
+                 metal_gap: float = 0.05, transiesta: Optional[bool] = None, lams=None):
     """Compute J (or the frozen-potential energy curve) for one defect pair.
 
     Steps (each also available on its own, see the tutorials): 1. inputs and contour,
@@ -2280,9 +2141,13 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     Dyson system (cached in folder/results_name/Static), 5. kernel on the contour,
     6. results written to folder/results_name.
 
-    method          : 'rkky'              pristine G0 on the superposition system (same regions
-                                          and vertices as rkky_sup; no adatom vertex term)
-                      'rkky_sup'          superposed reference, one spin-averaged G
+    method          : 'lambda_scan'       liechtenstein_sup with every spin splitting scaled by
+                                          lambda (lams), contour end of lambda = 1: where the
+                                          weak-field (second-order) expansion holds; returns a
+                                          LambdaScan (see lambda_scan)
+                      'rkky'              pristine G0 on the superposition system (same regions
+                                          and vertices as liechtenstein_sup; adatoms enter
+                                          through Sigma_up - Sigma_dn, see downfold)
                       'liechtenstein_sup' ('lkag_sup') superposed reference, LKAG
                       'liechtenstein'     ('lkag') two-defect DFT device, LKAG
                       'frozen'            two-defect DFT device, frozen-potential
@@ -2307,14 +2172,21 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     N_imp, N_buffer : device layout of the single-defect builders (None: automatic)
     adatom_species, defect_type, Z : how the defects are found ('adatom' of any element,
                       or 'heteroatom' with Z); a defect may be a group of atoms
-    downfold        : fold the adatoms into their carbons (rkky_sup, liechtenstein_sup,
-                      frozen_sup); exact (Loewdin partitioning). None (default): True for
-                      adatoms in the single-defect methods, False otherwise (DFT devices keep
-                      the adatoms explicit; heteroatoms have nothing to fold). False with
-                      adatoms REMOVES them from the superposed reference (warning): the anchor
-                      pz is then not taken out of the pi system. rkky: no adatom term (G0 does
-                      not couple the adatom); downfold only shapes the regions so that all
-                      single-defect methods share them.
+    downfold        : adatoms of the single-defect methods, folded into the carbons they bind to
+                      by exact Loewdin partitioning, Sigma_A^s(z) = (H_CA - z S_CA)(z S_AA -
+                      H_AA^s)^-1 (H_AC - z S_AC) per spin.
+                      liechtenstein_sup, frozen_sup: always True (the reference carries Sigma_A^s,
+                        the vertex Sigma_A^up - Sigma_A^dn; removing the adatom would leave the
+                        anchor pz in the pi system); False is refused.
+                      rkky: True (default) - vertex Delta_CC + Sigma_A^up - Sigma_A^dn, the s-d
+                        coupling of the adatom to the host (Schrieffer-Wolff), so rkky is the
+                        textbook RKKY, second order in that coupling around the pristine G0;
+                        False - the adatom is removed and the vertex is Delta_CC only, the
+                        splitting the adatom induced on the carbons of its single-defect file.
+                        Equal when the moment lives on the carbons (H on a GNR), different when
+                        the adatom carries it (see the tutorials).
+                      DFT methods: False (the adatoms are explicit in the device); heteroatoms
+                      have nothing to fold.
     region, radius  : vertex region, default 'disjoint' (each atom to one defect by
                       region_assign, kept if its weight >= region_wmin; no distance cutoff).
                       'radius' / 'square' / 'atom_mask' are accepted but must not overlap.
@@ -2322,31 +2194,29 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                       the only rule of the two-defect DFT devices)
     region_weight, region_wmin : 'delta' (||H_up - H_dn||_aa, eV; default 1e-3 = 1 meV,
                       recommended) or 'mulliken' (|m_a|, muB; fast option 1e-3)
-    vertices        : single-defect methods (rkky, rkky_sup, liechtenstein_sup, frozen_sup):
+    vertex_field    : single-defect methods (rkky, liechtenstein_sup, frozen_sup):
                       'region' (default: total Delta of the superposed pair in each region, the
                       whole region rotates - LKAG/DFT definition) or 'own' (own single-defect
                       Delta, independent insertions - textbook RKKY). Each run prints the model
                       and warns when it is not the most physical one for the method
                       (vertex_model). The DFT methods have only 'region'.
-    vertex_downfold : rkky_sup with downfold: 'linear' (default, second order, exact) or 'full'
-                      (warns: O(Delta^3) beyond the order of rkky_sup)
-    vertex          : projection of the exchange field X = H_up - H_dn onto the vertex of each
+    vertex_projection : projection of the exchange field X = H_up - H_dn onto the vertex of each
                       region (oj_device.VERTEX_MODES; arXiv:2309.02558):
                       'lp' (default) Local Projection: region block + half of every bond that
                         crosses the region surface; complete (a global rotation costs nothing)
                         and additive (J_ij = sum of the atom-pair J_ab, orbital-resolved output
                         on the regions); the vertex lives on region + one bond shell;
-                      'block' (old 'full') the region block only; 'atomic' (old 'onsite') the
-                        atomic on-site blocks, TB2J-like (not with downfolding; for adatoms it
-                        drops the C-H bond field). Every run prints the share of the field on
-                        the bonds crossing the surfaces and warns above 10 %.
+                      'block' the region block only (bonds crossing the surface never rotate);
+                      'atomic' the atomic on-site blocks, TB2J-like (not with downfolding; for
+                        adatoms it drops the C-H bond field). Every run prints the share of the
+                        field on the bonds crossing the surfaces and warns above 10 %.
     sum_rule_check  : also compute the global-rotation sum rule K_i = K_ij + K_iR (run.result.
                       sum_rule: curvature of rotating region i alone, coupling to the rest R,
                       violation = part of X assigned to no region; 0 for 'lp'). liechtenstein
-                      (Gamma, not periodic), liechtenstein_sup, rkky_sup, rkky with
-                      vertices='region'; one extra set of solves per energy.
+                      (Gamma, not periodic), liechtenstein_sup and rkky with vertex_field='region';
+                      one extra set of solves per energy.
     prefactor       : default -1/(2 pi): J = (E_FM - E_AFM)/2, J < 0 FM
-    reference       : magnetic reference of liechtenstein, liechtenstein_sup, rkky_sup and
+    reference       : magnetic reference of liechtenstein, liechtenstein_sup, rkky and
                       the frozen methods: 'FM' (default), 'AFM' (DFT: DEVICE_FILES['AFM'];
                       superposition: defect j reversed; the kernel sign is flipped so that J
                       keeps the convention), 'auto' (Lieb's rule for adatoms: FM on the same
@@ -2358,8 +2228,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                       J' = (J_FM + J_AFM)/2 (bilinear, compare with the DFT energies) and
                       B_eff = (J_FM - J_AFM)/4 (non-Heisenberg part).
     longitudinal    : LKAG methods: also integrate the same-spin kernel P (result.P_meV),
-                      the longitudinal response of the exchange fields; P = J for rkky,
-                      rkky_sup. Cost +10-25 % (no new factorization).
+                      the longitudinal response of the exchange fields; P = J for rkky.
+                      Cost +10-25 % (no new factorization).
     frozen_region   : frozen methods: region whose exchange field is rotated, 'i' or 'j'
     n_angles        : frozen methods: interior angles in (0, pi) (harmonics 1..n_angles)
     periodic, time_reversal, kgrid : liechtenstein on the periodic DFT cell with its k grid
@@ -2377,6 +2247,33 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     cache_static, save_deltas, force_rebuild : build cache of the device
     comm, blas_threads : MPI communicator (contour energies distributed) and BLAS threads
     sparsity_atol   : drop |H|, |S| <= atol when any DFT file is read (default 1e-6)
+    mu              : end of the contour (chemical potential of the reference, device frame
+                      = electrode Fermi level at 0; the contour energies become E + mu):
+                      'auto' (default) -> the own Fermi level of the DFT file(s),
+                          mu_f = shift - pristine_shift (DFTDevice: the two-defect file;
+                          superposition: mean of the two single-defect files, which must agree
+                          within mu_tol), when the electrodes are gapped (an in-gap level of a
+                          periodic DFT file keeps its occupation only there); the electrode
+                          Fermi level (0) when they are metallic (warning if |mu_f| > mu_tol);
+                          0 for a TranSiesta file at 0 V (its chemical potential).
+                      'electrode' -> 0 (the behaviour before 9 Dec 2026), 'file' -> mu_f
+                      always, or a float (eV). rkky (pristine G0, no in-gap state) does not
+                      depend on mu inside the gap; periodic=True ends at the cell's own E_F.
+    mu_tol          : tolerance (eV) of the Fermi-level checks above (default 0.05)
+    in_gap_check    : count of the in-gap levels of the reference below mu (exact, Sylvester
+                      inertia of E S - H - Sigma_L - Sigma_R [- U] plus the lead and adatom
+                      poles) against the DFT state (levels of the file(s) below their own
+                      Fermi level), gapped electrodes only: 'error' (default: the run stops
+                      with the report), 'warn' (warning, the run goes on) or 'off'. A pruned basis that misplaces the in-gap levels (pz,
+                      pz+dpi for H adatoms) fails it. Report in run.fermi, run_config.json.
+    mu_margin, edge_margin, metal_gap : no reference level allowed within mu_margin of mu
+                      (default max(5 k_B T, 5 meV)); the count starts edge_margin above the
+                      valence band; electrodes with a gap below metal_gap are metallic
+    lams            : method='lambda_scan': the lambda values (default 0.05 0.1 0.2 0.3 0.5 0.7;
+                      lambda = 1 is always added)
+    transiesta      : DFT methods: None (default) detects a TranSiesta file from its fdf
+                      (SolutionMethod transiesta, TS.Voltage); True / False forces it. Only
+                      0 V is accepted; the contour then ends at the electrode Fermi level.
     fsm_correction  : remove the uniform spin splitting of SIESTA fixed-spin-moment files
                       (H_s -> H_s + (Ef_s - (Ef_up + Ef_dn)/2) S; default True)
     temperature_check, temperature_tol : contour T vs ElectronicTemperature of the files
@@ -2384,27 +2281,30 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
 
     Returns ExchangeRun (ReferenceRuns for reference='both'; None on ranks > 0).
     """
-    _args = {k: v for k, v in locals().items() if k not in ("removed",)}
-    if "vertex_source" in removed or method == "rkky_nm":
-        raise TypeError("rkky_nm (nonmagnetic two-defect reference) was removed; use rkky, "
-                        "rkky_sup, liechtenstein or liechtenstein_sup")
-    if "region_rcut" in removed:
-        raise TypeError("region_rcut was removed: regions have no distance cutoff (J follows "
-                        "the Delta tail and is not converged until the whole cell is "
-                        "included). Use region_wmin (1e-3 eV) or region_weight='mulliken'.")
-    if removed:
-        raise TypeError(f"run_exchange() got unexpected arguments {sorted(removed)}")
+    _args = dict(locals())
+    if str(method).lower().strip() == "lambda_scan":
+        skip = ("method", "lams", "mu", "in_gap_check", "results_name", "folder", "verbose")
+        return lambda_scan(lams if lams is not None else (0.05, 0.1, 0.2, 0.3, 0.5, 0.7),
+                           method="liechtenstein_sup", mu=mu, in_gap_check=in_gap_check,
+                           folder=folder, verbose=verbose,
+                           **{k: v for k, v in _args.items() if k not in skip})
+    if lams is not None:
+        raise ValueError("lams is used by method='lambda_scan' only")
     ojd.parse_basis(basis)                     # validates basis names early
+    if in_gap_check not in ojd.CHECK_MODES:
+        raise ValueError(f"in_gap_check must be one of {ojd.CHECK_MODES}")
+    if not isinstance(mu, (int, float, np.floating)) and str(mu).lower() not in ojd.CHEMICAL_POTENTIAL_MODES:
+        raise ValueError(f"mu must be a float (eV) or one of {ojd.CHEMICAL_POTENTIAL_MODES}")
     method = canonical_method(method)
     if method not in METHODS:
         raise ValueError(f"Unknown method '{method}'. Use one of {tuple(METHODS)}")
     reference = str(reference).upper() if str(reference).lower() != "both" else "both"
     if reference not in ("FM", "AFM", "AUTO", "both"):
         raise ValueError("reference must be 'FM', 'AFM', 'both' or 'auto'")
-    if vertices not in ("region", "own"):
-        raise ValueError("vertices must be 'region' or 'own'")
-    if vertices == "own" and method not in SINGLE_DEFECT_METHODS:
-        raise ValueError(f"vertices='own' needs single-defect calculations ({SINGLE_DEFECT_METHODS}); "
+    if vertex_field not in ("region", "own"):
+        raise ValueError("vertex_field must be 'region' or 'own'")
+    if vertex_field == "own" and method not in SINGLE_DEFECT_METHODS:
+        raise ValueError(f"vertex_field='own' needs single-defect calculations ({SINGLE_DEFECT_METHODS}); "
                          f"{method} uses the two-defect DFT device, whose splitting cannot be "
                          "split by owner (only 'region')")
     if method not in REFERENCE_METHODS and reference != "FM":
@@ -2424,31 +2324,28 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         raise ValueError("cell_resolved=True needs periodic=True (the device has no cells)")
     if method in FROZEN_METHODS and frozen_region not in ("i", "j"):
         raise ValueError("frozen_region must be 'i' or 'j'")
-    vertex = ojd.check_vertex(vertex)            # 'full' -> 'block', 'onsite' -> 'atomic'
+    vertex = ojd.check_vertex(vertex_projection)
     if sum_rule_check and (method in FROZEN_METHODS or periodic):
         raise ValueError("sum_rule_check is available for liechtenstein (not periodic), "
-                         "liechtenstein_sup, rkky_sup and rkky")
+                         "liechtenstein_sup and rkky")
     if vertex == "atomic" and defect_type == "adatom":
         _warn_once("vertex='atomic' keeps only the atomic on-site blocks of the exchange field: "
                    "the C-H bond field of the adatoms is dropped (J -13 to -28 %, global-rotation "
                    "sum rule broken by 70-2500 % for H adatoms; tests/LP_vertex_tests.ipynb). Use "
-                   "it to compare with TB2J; vertex='lp' is the consistent projection.")
+                   "it to compare with TB2J; vertex_projection='lp' is the consistent projection.")
     superposition_adatoms = (defect_type == "adatom" and method in SINGLE_DEFECT_METHODS
                              and not periodic)
     if downfold is None:
-        # Explicit split (8 Dec 2026): the adatom's spin-averaged Hamiltonian is part of the
-        # chemical reference (Sigma_A[H_avg] in G_V) and its splitting part of the vertex; both
-        # are evaluated on the carbons by exact Loewdin folding. Removing the adatom instead
-        # would leave the anchor pz in the pi system (no midgap state in the reference).
+        # adatoms of the superposition methods are folded (exact Loewdin partitioning)
         downfold = superposition_adatoms
     elif not downfold and superposition_adatoms and method != "rkky":
-        warnings.warn(f"{method} with downfold=False REMOVES the adatoms from the superposed "
-                      "reference: their chemical scattering (the anchor pz taken out of the pi "
-                      "system) is lost and only their effect on the carbons in V_x, Delta_x "
-                      "remains. downfold=True (default) is exact.", stacklevel=2)
+        raise ValueError(f"{method} always folds the adatoms (downfold=True): its reference carries "
+                         "Sigma_A^s and its vertex Sigma_A^up - Sigma_A^dn exactly; removing the "
+                         "adatoms would leave the anchor pz in the pi system. downfold=False is "
+                         "available for rkky only.")
     if vertex == "atomic" and downfold:
-        raise ValueError("vertex='atomic' is not available with downfolded adatoms "
-                         "(set downfold=False explicitly)")
+        raise ValueError("vertex='atomic' is not available with folded adatoms (the adatom field "
+                         "is an inter-atomic term on the carbons); rkky: set downfold=False")
     if reference == "both":
         runs = {}
         for ref in ("FM", "AFM"):
@@ -2503,7 +2400,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             raise ValueError("The input file must define PRISTINE_FILE (pristine electrode)")
         folder_ = Path(folder) if folder is not None else Path(f"H_{system_name}_{basis}_{method}")
         name_ = results_name or (_default_results_name(
-            method, defect_i, defect_j, n_dist, downfold, region, radius, vertices, frozen_region)
+            method, defect_i, defect_j, n_dist, downfold, region, radius, vertex_field, frozen_region)
             + ("_periodic" if periodic else "")
             + {"AFM": "_AFMref", "AUTO": "_autoref"}.get(reference, "")
             + {"lp": "_lp", "atomic": "_atomic"}.get(vertex, ""))   # 'block': names before 8 Dec 2026
@@ -2512,7 +2409,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         needs_single = builder_name not in ("DFTDevice", "PeriodicDFT")
         for label in ((defect_i, defect_j) if needs_single else ()):
             if label not in files:
-                raise KeyError(f"'{label}' not in DEFECT_FILES ({list(files)})")
+                raise KeyError(f"{method} needs the single-defect file '{label}' in DEFECT_FILES "
+                               f"({list(files) or 'none given'})")
         fm = None
         if builder_name in ("DFTDevice", "PeriodicDFT"):
             templates = data.get("DEVICE_FILES", {})
@@ -2536,13 +2434,13 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         settings = dict(builder=builder_name, method=build_method, basis=basis, align=align,
                         n_dist=n_dist, defect_i=defect_i, defect_j=defect_j,
                         defect_type=defect_type, adatom_species=adatom_species, Z=Z,
-                        downfold=downfold, region=region, radius=radius, vertices=vertices,
+                        downfold=downfold, region=region, radius=radius, vertex_field=vertex_field,
                         N_imp=N_imp, N_buffer=N_buffer,
                         sparsity_atol=sparsity_atol, region_assign=region_assign,
                         region_weight=region_weight, region_wmin=region_wmin,
                         mulliken_column=mulliken_column, reference=reference,
                         fsm_correction=bool(fsm_correction),
-                        periodic=bool(periodic), kgrid=repr(kgrid),
+                        periodic=bool(periodic), kgrid=repr(kgrid), transiesta=repr(transiesta),
                         builder_kwargs=sorted((k, repr(v)) for k, v in (builder_kwargs or {}).items()),
                         defect_entries=[entry(k) for k in ((defect_i, defect_j) if needs_single else ())])
         key = build_key(settings, input_files) if cache_static else None
@@ -2551,7 +2449,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         if builder_name == "PeriodicDFT":       # cheap to build: no cache
             builder = PeriodicDFT(fm, basis=basis, defect_type=defect_type, species=adatom_species,
                                   Z=Z, region=region, weight=region_weight, w_min=region_wmin,
-                                  mulliken_column=mulliken_column, kgrid=kgrid, vertex=vertex,
+                                  mulliken_column=mulliken_column, kgrid=kgrid, vertex_projection=vertex,
                                   verbose=verbose)
             close_setup()
             obj = builder.build(build_method)
@@ -2590,18 +2488,17 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                 raise ValueError("The two-defect DFT devices only support region_assign='nearest'")
         else:
             extra["assign"] = region_assign or "dominant"
-        if builder_name == "PristineTiled":
-            builder = PristineTiled(H_0, specs, n_dist, basis=basis, N_imp=N_imp, N_buffer=N_buffer,
-                                    region=region, radius=radius, downfold=downfold, **extra)
-        elif builder_name == "SuperpositionDyson":
+        if builder_name == "SuperpositionDyson":
             builder = SuperpositionDyson(H_0, specs, n_dist, basis=basis, N_imp=N_imp,
                                          N_buffer=N_buffer, region=region, radius=radius,
-                                         downfold=downfold, vertices=vertices,
-                                         reference=reference, **extra)
+                                         downfold=downfold, vertex_field=vertex_field,
+                                         reference=reference, pristine_shift=eshift,
+                                         vertex_projection=vertex, **extra)   # projected by build()
         else:
             builder = DFTDevice(fm, H_0, basis=basis, defect_type=defect_type,
                                 species=adatom_species, Z=Z, region=region, radius=radius,
-                                **extra)
+                                pristine_shift=eshift, transiesta=transiesta,
+                                vertex_projection=vertex, **extra)   # projected by build()
         close_setup()
         obj = builder.build(build_method)
         if cache_static:
@@ -2630,15 +2527,43 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     else:
         prep = prepare()
     obj = prep["obj"]
-    if builder_name != "PeriodicDFT":           # periodic: projection done by the builder
-        project_vertices(obj, builder_name, vertex)
+    # the builders project at the end of build(); this only acts on a cached build of another
+    # projection (it restores the stored block vertices first) and is a no-op otherwise
+    project_vertices(obj, builder_name, vertex)
     share = obj.info.get("surface_share")
     if share and any(x is not None and x > ojd.SURFACE_WARN for x in share):
         warnings.warn(f"{max(x for x in share if x is not None):.0%} of the exchange field of a region sits "
                       "on bonds crossing its surface: J depends on where the regions end "
                       "(use larger regions, e.g. a smaller region_wmin)"
-                      + ("; with vertex='block' these bonds rotate with no region (sum rule "
-                         "violated), use vertex='lp'" if vertex == "block" else ""), stacklevel=2)
+                      + ("; with vertex_projection='block' these bonds rotate with no region (sum rule "
+                         "violated), use vertex_projection='lp'" if vertex == "block" else ""), stacklevel=2)
+
+    # 4b. chemical potential of the reference: where the contour ends (rank 0, broadcast)
+    def chemical_potential():
+        if builder_name == "PeriodicDFT":
+            return ojd.FermiReport(0.0, "periodic", str(mu), {}, [], 0.0, 0.0, check=in_gap_check,
+                                   notes=["periodic cell: the contour ends at the cell's own "
+                                          "Fermi level"])
+        H0_full = ojd.read_hamiltonian(prep["data"]["PRISTINE_FILE"])
+        return ojd.reference_chemical_potential(
+            obj, build_method, mu=mu, H0_full=H0_full, pristine_shift=prep["eshift"],
+            contour_T=prep["contour"].get("T"), mu_tol=mu_tol, in_gap_check=in_gap_check,
+            edge_margin=edge_margin, mu_margin=mu_margin, metal_gap=metal_gap,
+            lead_eta=lead_eta, verbose=verbose, stacklevel=3)
+    if parallel:
+        fermi_rep, error = None, None
+        if rank == 0:
+            try:
+                fermi_rep = chemical_potential()
+            except Exception:
+                error = traceback.format_exc()
+        error = comm.bcast(error, root=0)
+        if error:
+            raise RuntimeError("run_exchange failed on rank 0:\n" + error)
+        fermi_rep = comm.bcast(fermi_rep, root=0)
+    else:
+        fermi_rep = chemical_potential()
+    mu_ref = float(fermi_rep.mu)
     data, contour, H_0 = prep["data"], prep["contour"], prep["H_0"]
     folder, results_name = Path(prep["folder"]), prep["results_name"]
     results_dir = folder / results_name
@@ -2647,6 +2572,11 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     header = [("Builder", builder_name), ("Basis", basis)]
     if builder_name != "SuperpositionDyson":       # the Dyson header prints its own row
         header.append(("Vertex projection", _projection_text(vertex, share)))
+    ts_file = bool(getattr(obj, "info", {}).get("transiesta", False)) if builder_name == "DFTDevice" else False
+    header.append(("Chemical potential", f"mu = {mu_ref:+.4f} eV ({fermi_rep.source}"
+                   + (", TRANSIESTA file at 0 V" if ts_file else "") + "); contour E -> E + mu"
+                   + ("" if fermi_rep.ok else "; CHECK FAILED (see the warning)")))
+    energies = np.asarray(contour["En"]) + (0.0 if builder_name == "PeriodicDFT" else mu_ref)
     if parallel:
         comm.Barrier()
         threads = limit_blas_threads(comm, blas_threads)
@@ -2672,14 +2602,14 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         header.append(("Reference", f"FM (FM DFT file); {lieb_rule}"))
     if method == "frozen":
         result = calculate_frozen_energy(
-            **obj.exchange_kwargs(build_method), energies=contour["En"],
+            **obj.exchange_kwargs(build_method), energies=energies,
             contour_weights=contour["weights"], region=frozen_region, n_angles=n_angles,
             c0=-1 if reference == "AFM" else 1, lead_eta=lead_eta, nk=nk,
             comm=comm if parallel else None, verbose=verbose, header=header)
     elif method == "frozen_sup":
         result = calculate_frozen_energy_dyson(
-            obj, contour["En"], contour["weights"], region=frozen_region, n_angles=n_angles,
-            lead_eta=lead_eta, vertices=vertices, comm=comm if parallel else None,
+            obj, energies, contour["weights"], region=frozen_region, n_angles=n_angles,
+            lead_eta=lead_eta, vertex_field=vertex_field, comm=comm if parallel else None,
             verbose=verbose, header=header)
     elif builder_name == "PeriodicDFT":
         if dos_energies is not None:
@@ -2693,8 +2623,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             reference_sign=-1 if reference == "AFM" else 1)
     elif builder_name == "SuperpositionDyson":
         result = calculate_exchange_dyson(
-            obj, method, contour["En"], contour["weights"], prefactor=prefactor,   # s_i s_j applied inside
-            lead_eta=lead_eta, vertex_downfold=vertex_downfold, vertices=vertices,
+            obj, method, energies, contour["weights"], prefactor=prefactor,   # s_i s_j applied inside
+            lead_eta=lead_eta, vertex_field=vertex_field,
             orbital_resolved=orbital_resolved, verbose=verbose,
             comm=comm if parallel else None, solver=solver, orbital_kernel=orbital_kernel,
             self_energy_mode=self_energy_mode,
@@ -2702,7 +2632,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             header=header, longitudinal=longitudinal, sum_rule_check=sum_rule_check)
     else:
         result = calculate_exchange(
-            **obj.exchange_kwargs(method), prefactor=prefactor_eff, energies=contour["En"],
+            **obj.exchange_kwargs(method), prefactor=prefactor_eff, energies=energies,
             contour_weights=contour["weights"], nk=nk, lead_eta=lead_eta,
             orbital_resolved=orbital_resolved, orbital_kernel=orbital_kernel, verbose=verbose,
             header=header,
@@ -2724,8 +2654,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     config = dict(method=method, builder=builder_name, basis=basis, n_dist=n_dist,
                   defect_i=defect_i, defect_j=defect_j, defect_type=defect_type,
                   adatom_species=adatom_species, Z=Z, downfold=downfold, region=region,
-                  radius=radius, vertices=vertices,
-                  vertex_downfold=vertex_downfold, prefactor=prefactor_eff, align=align,
+                  radius=radius, vertex_field=vertex_field,
+                  prefactor=prefactor_eff, align=align,
                   reference=reference, periodic=bool(periodic),
                   reference_rule=(obj.info.get("reference_rule")
                                   if builder_name == "SuperpositionDyson" else lieb_rule),
@@ -2733,7 +2663,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                                   if builder_name == "SuperpositionDyson" else reference),
                   spin_signs=list(signs),
                   time_reversal=bool(time_reversal) if periodic else None,
-                  kgrid=list(obj.kgrid) if periodic else None, vertex=vertex,
+                  kgrid=list(obj.kgrid) if periodic else None, vertex_projection=vertex,
                   surface_share=([None if x is None else float(x) for x in share] if share else None),
                   sum_rule=getattr(result, "sum_rule", None),
                   cell_resolved=bool(cell_resolved),
@@ -2748,6 +2678,11 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                   fsm_fermi_levels=dict(ojd.FSM_LOG) if fsm_correction else {},
                   mpi_ranks=comm.Get_size() if parallel else 1,
                   pristine_file=str(data["PRISTINE_FILE"]),
+                  mu_eV=mu_ref, mu_requested=(float(mu) if isinstance(mu, (int, float, np.floating))
+                                              else str(mu)),
+                  in_gap_check=in_gap_check, transiesta=ts_file,
+                  chemical_potential=fermi_rep.as_dict(),
+                  electrodes=ojd.electrode_summary(obj),
                   defect_files={k: (files[k] if isinstance(files[k], dict) else str(files[k]))
                                 for k in (defect_i, defect_j) if k in files},
                   device_files={k: str(v) for k, v in data.get("DEVICE_FILES", {}).items()},
@@ -2766,7 +2701,7 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                                                      else "indices"),
                       dos_n_energies=len(np.atleast_1d(dos_energies)))
     run = ExchangeRun(method, config, result, results_dir, obj, prep["builder"], H_0, contour,
-                      prep["specs"], info=dict(pristine_eshift=prep["eshift"]))
+                      prep["specs"], info=dict(pristine_eshift=prep["eshift"], fermi=fermi_rep))
     run.dos = curves
     if write_results:
         _save(run, cached)
@@ -2775,6 +2710,171 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                      meta=dict(method=method, eta=dos_eta, orbitals=config["dos_orbitals"]))
         say(f"Results written to {results_dir}")
     return run
+
+# ===========================================================================
+# Weak-field scan: where second-order (RKKY-like) theory holds
+# ===========================================================================
+# delta_scale = lambda multiplies every spin splitting of the superposition (carbons and folded
+# adatoms) at a fixed spin-averaged Hamiltonian: H_s(lambda) = H_avg + s lambda Delta / 2.
+# LKAG is even in lambda, J(lambda) = lambda^2 [J2 + J4 lambda^2 + ...], so J(lambda)/lambda^2
+# tends to the second-order coefficient J2 (what a spin-averaged RKKY expansion would give) only
+# if the reference keeps the same occupation down to lambda -> 0. A defect level of the
+# spin-averaged Hamiltonian close to the contour end mu (an unpaired electron: H adatom, B
+# substitution, whose averaged level lies at the file's own Fermi level) is crossed or reached
+# as lambda changes: J/lambda^2 then has no finite limit and second order does not exist. The
+# occupation of the reference is counted at every lambda (in-gap count against the DFT state,
+# at the mu of lambda = 1), so the scan shows where the perturbative regime ends.
+
+@dataclass(eq=False)
+class LambdaScan:
+    """lambda_scan result: J(lambda) of liechtenstein_sup at a fixed contour end mu."""
+    method: str
+    lams: np.ndarray
+    J_meV: np.ndarray
+    ok: np.ndarray                 # the reference keeps the DFT occupation, no level at mu
+    counts: List[dict]
+    mu: float
+    runs: List["ExchangeRun"]
+    rtol: float = 0.05
+    second_order_meV: Optional[float] = None    # lim J/lambda^2 (perturbative branch), or None
+    lam_break: Optional[float] = None           # first lambda outside the perturbative branch
+    lam_onset: Optional[float] = None           # smallest lambda from which every point is ok
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def J_over_lam2(self) -> np.ndarray:
+        return self.J_meV / self.lams ** 2
+
+    def as_dict(self) -> dict:
+        return dict(method=self.method, lams=[float(x) for x in self.lams],
+                    J_meV=[float(x) for x in self.J_meV],
+                    J_over_lam2_meV=[float(x) for x in self.J_over_lam2],
+                    ok=[bool(x) for x in self.ok], counts=self.counts, mu_eV=float(self.mu),
+                    rtol=self.rtol, second_order_meV=self.second_order_meV,
+                    lam_break=self.lam_break, lam_onset=self.lam_onset, notes=self.notes)
+
+    def summary(self) -> str:
+        lines = [f"lambda scan ({self.method}), contour end mu = {self.mu:+.4f} eV (that of lambda = 1)",
+                 f"{'lambda':>8s} {'J (meV)':>11s} {'J/lambda^2':>12s}  occupation (actual/expected up, dn)  ok"]
+        for lam, J, c, ok in zip(self.lams, self.J_meV, self.counts, self.ok):
+            occ = ", ".join(f"{k} {v['actual']}/{v.get('expected', '-')}"
+                            + (f" ({v['near_mu']} at mu)" if v.get("near_mu") else "") for k, v in c.items())
+            lines.append(f"{lam:8.3f} {J:+11.4f} {J / lam ** 2:+12.4f}  {occ:36s} {'yes' if ok else 'NO'}")
+        lines += [f"  {n}" for n in self.notes]
+        return "\n".join(lines)
+
+def _occupation_ok(rep) -> bool:
+    if not rep.counts:
+        return True
+    for c in rep.counts.values():
+        ex = c.get("expected")
+        if c.get("near_mu") or (ex is not None and int(round(ex)) != c["actual"]):
+            return False
+    return True
+
+def lambda_scan(lams=(0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0), method: str = "liechtenstein_sup",
+                mu="auto", in_gap_check: str = "error", rtol: float = 0.05,
+                folder=None, verbose: bool = True, **kw) -> LambdaScan:
+    """J(lambda) of liechtenstein_sup with every spin splitting scaled by lambda (delta_scale).
+
+    lams        : scaling factors (lambda = 1 is always added: it fixes mu and is the real system).
+    mu          : contour end of the lambda = 1 run (run_exchange's mu); every other lambda uses
+                  the same value, so the scan follows one chemical potential.
+    in_gap_check: check of the lambda = 1 run ('error' by default: the real system must pass).
+                  At lambda < 1 the count is recorded, not enforced: it tells whether the
+                  reference still has the DFT occupation (`ok`).
+    rtol        : J/lambda^2 within rtol of its smallest-lambda value -> perturbative branch.
+    kw          : run_exchange arguments (defect_i, defect_j, n_dist, basis, inputs, cc_file,
+                  reference 'FM' / 'AFM' / 'auto', builder_kwargs, ...).
+    Results: one folder per lambda under `folder` (default 'lambda_scan'); lambda_scan.json.
+    Returns a LambdaScan (summary(), second_order_meV, lam_break, lam_onset; plot with
+    oj_plot.plot_lambda_scan)."""
+    method = canonical_method(method)
+    if method != "liechtenstein_sup":
+        raise ValueError("lambda_scan scales the splittings of the superposition: "
+                         "method='liechtenstein_sup' (rkky is exactly quadratic in lambda)")
+    if str(kw.get("reference", "FM")).lower() == "both":
+        raise ValueError("lambda_scan needs one reference ('FM', 'AFM' or 'auto')")
+    for bad in ("results_name", "mu", "in_gap_check"):
+        kw.pop(bad, None)
+    lam_list = sorted({float(x) for x in lams} | {1.0})
+    if lam_list[0] <= 0:
+        raise ValueError("lambda must be > 0")
+    builder_kwargs = dict(kw.pop("builder_kwargs", None) or {})
+    folder = Path(folder) if folder is not None else Path("lambda_scan")
+    ref = str(kw.get("reference", "FM"))
+    tag = f"{method}_{kw.get('defect_i', 'H0')}_{kw.get('defect_j', 'H0')}_n{kw.get('n_dist', 2)}_{ref}"
+    say = print if verbose else (lambda *a, **k: None)
+
+    def one(lam, mu_, check):
+        with warnings.catch_warnings():
+            if check != "error":
+                warnings.simplefilter("ignore")
+            return run_exchange(method, mu=mu_, in_gap_check=check, folder=str(folder),
+                                results_name=f"{tag}_lam{lam:g}",
+                                builder_kwargs=dict(builder_kwargs, delta_scale=lam),
+                                **dict(kw, verbose=False))
+    comm = kw.get("comm")
+    runs = {1.0: one(1.0, mu, in_gap_check)}
+    mu1 = runs[1.0].mu if runs[1.0] is not None else None
+    if comm is not None:
+        mu1 = comm.bcast(mu1, root=0)
+    if runs[1.0] is not None:
+        say(f"lambda = 1: mu = {mu1:+.4f} eV, J = {runs[1.0].J_meV:+.4f} meV")
+    for lam in lam_list[:-1]:
+        runs[lam] = one(lam, mu1, "warn")
+        if runs[lam] is not None:
+            say(f"lambda = {lam:g}: J = {runs[lam].J_meV:+.4f} meV, "
+                f"J/lambda^2 = {runs[lam].J_meV / lam ** 2:+.4f}")
+    if runs[1.0] is None:                       # MPI ranks > 0
+        return None
+    lam_arr = np.array(lam_list)
+    J = np.array([runs[l].J_meV for l in lam_list])
+    counts = [{k: {kk: (float(vv) if isinstance(vv, (float, np.floating)) else vv)
+                   for kk, vv in v.items()} for k, v in (runs[l].fermi.counts or {}).items()}
+              for l in lam_list]
+    ok = np.array([_occupation_ok(runs[l].fermi) for l in lam_list])
+    y = J / lam_arr ** 2
+    notes, second, lam_break, onset = [], None, None, None
+    bad = np.flatnonzero(~ok)
+    onset = float(lam_arr[bad[-1] + 1]) if bad.size and bad[-1] + 1 < len(lam_arr) else (
+        float(lam_arr[0]) if not bad.size else None)
+    if ok[0]:
+        branch = [0]
+        for k in range(1, len(lam_arr)):
+            if ok[k] and abs(y[k] - y[0]) <= rtol * max(abs(y[0]), 1e-12):
+                branch.append(k)
+            else:
+                lam_break = float(lam_arr[k])
+                break
+        if len(branch) >= 2:
+            x2 = lam_arr[branch[:3]] ** 2
+            second = float(np.polyfit(x2, y[branch[:3]], 1)[1])
+            notes.append(f"perturbative branch: J/lambda^2 -> {second:+.4f} meV for lambda -> 0; "
+                         + (f"it ends at lambda = {lam_break:g}" if lam_break else "it reaches lambda = 1")
+                         + (" (occupation change or a level at mu)" if lam_break and not ok[lam_arr == lam_break][0]
+                            else f" (J/lambda^2 changes by more than {100 * rtol:.0f} %)" if lam_break else ""))
+        else:
+            lam_break = float(lam_arr[0])
+            change = 100 * abs(y[1] - y[0]) / max(abs(y[0]), 1e-12) if len(y) > 1 else 0.0
+            notes.append(f"no plateau down to lambda = {lam_arr[0]:g}: J/lambda^2 changes by {change:.0f} % between "
+                         f"lambda = {lam_arr[0]:g} and {lam_arr[1]:g}. The reference keeps the DFT occupation, but "
+                         "a level approaches mu as lambda -> 0 (resonance): no finite second-order limit")
+    else:
+        lam_break = float(lam_arr[0])
+        notes.append(f"no weak-field limit: at lambda = {lam_arr[0]:g} the reference does not keep the "
+                     "DFT occupation (a level within mu_margin of mu or on the other side of it): "
+                     "J/lambda^2 has no finite second-order limit")
+    if onset is not None and onset > lam_arr[0]:
+        notes.append(f"the reference has the DFT occupation for lambda >= {onset:g}")
+    if not ok[-1]:
+        notes.append("lambda = 1 fails the in-gap check (see the report of that run)")
+    scan = LambdaScan(method, lam_arr, J, ok, counts, mu1, [runs[l] for l in lam_list], rtol,
+                      second, lam_break, onset, notes)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{tag}_lambda_scan.json").write_text(json.dumps(scan.as_dict(), indent=2, default=str))
+    say(scan.summary())
+    return scan
 
 def _save(run: ExchangeRun, cached: bool) -> None:
     """ExchangeResult, orbital kernel, ExchangeViz, device geometry and the run config."""
@@ -2804,6 +2904,15 @@ def _save(run: ExchangeRun, cached: bool) -> None:
                             and a not in set(int(x) for x in run.obj.anchors)], dtype=int)
     else:
         adatoms = np.array([], dtype=int)
+    # electrodes (every method with self-energies): their atoms and orbitals in device
+    # indices here, their Hamiltonians in electrodes.npz (oj_device.load_electrodes)
+    el = ojd.electrode_info(run.obj)
+    el_arrays = {} if el is None else dict(
+        electrode_left_orbs=el["left_orbs"], electrode_right_orbs=el["right_orbs"],
+        electrode_left_atoms=el["left_atoms"], electrode_right_atoms=el["right_atoms"],
+        electrode_orbital_names_left=el["orbital_names_left"],
+        electrode_orbital_names_right=el["orbital_names_right"],
+        electrode_semi=np.asarray([el["semi_L"], el["semi_R"]]), transport_axis=el["axis"])
     np.savez_compressed(
         d / "ExchangeViz.npz",
         xyz=geom.xyz, cell=geom.cell, Z=geom.atoms.Z,
@@ -2813,7 +2922,9 @@ def _save(run: ExchangeRun, cached: bool) -> None:
         orbital_names_i=ojd.get_orbital_names(H, orb_i),
         orbital_names_j=ojd.get_orbital_names(H, orb_j),
         defect_atoms=np.array(run.obj.anchors), adatom_atoms=adatoms,
-        method=run.method, basis=run.config["basis"])
+        method=run.method, basis=run.config["basis"], **el_arrays)
+    if el is not None:
+        ojd.save_electrodes(d / "electrodes.npz", run.obj)
     geom.write(str(d / "device.fdf"))
     (d / "run_config.json").write_text(json.dumps(run.config, indent=2))
 
@@ -2822,7 +2933,7 @@ def atom_pair_J(src):
 
     src : ExchangeRun (orbital_resolved=True) or its results folder.
     Returns (atoms_i, atoms_j, J_ab) with device atom indices; J_ab.sum() = J.
-    With vertex='lp' (default) J_ab is the exchange of the atomic LP vertices of atoms a and
+    With vertex_projection='lp' (default) J_ab is the exchange of the atomic LP vertices of atoms a and
     b, (P_a X + X P_a)/2: the LP of a region is the sum of the atomic LPs of its atoms, so the
     region model is exactly the coarse-grained atomic Heisenberg model. With 'block' or
     'atomic' the split follows the indices of the propagators (sums to J, but the blocks are
@@ -2859,7 +2970,7 @@ def load_results(results_dir):
 # Input file (fdf-like) and command-line driver
 # ===========================================================================
 # One calculation per (method, pair, n_dist); lists in `method`, `pairs` and `n_dist` are
-# scanned. Example (see examples/*.in):
+# scanned. Example (see Python_scripts/*.in):
 #
 #     system_name     GNR
 #     pristine_file   DFT_Files/H_adatom/Elec/Elec/siesta/siesta.fdf
@@ -2881,7 +2992,6 @@ def load_results(results_dir):
 #
 # Every other key is a keyword of run_exchange (case-insensitive; '-' and '.' -> '_').
 # Relative paths are taken from the folder of the input file. Comments: '#' or '!'.
-INPUT_ONLY_KEYS = ("system_name", "pristine_file", "defect_files", "device_files", "pairs", "mpi")
 _PATH_KEYS = ("cc_file", "folder")
 
 
@@ -2956,6 +3066,8 @@ def read_input(path) -> dict:
         if k in raw and raw[k] is not None:
             raw[k] = rel(raw[k])
     mpi = bool(raw.pop("mpi", False))
+    if isinstance(raw.get("lams"), (int, float)):
+        raw["lams"] = [raw["lams"]]
     if "dos_energies" in raw and raw["dos_energies"] is not None:
         e0, e1, ne = raw["dos_energies"]
         raw["dos_energies"] = np.linspace(float(e0), float(e1), int(ne))
@@ -2972,22 +3084,29 @@ def read_input(path) -> dict:
     pairs = pairs if isinstance(pairs, list) else [pairs]
     n_list = raw.pop("n_dist", 2)
     n_list = n_list if isinstance(n_list, list) else [n_list]
-    allowed = set(inspect.signature(run_exchange).parameters) - {"removed", "method", "inputs",
+    allowed = set(inspect.signature(run_exchange).parameters) - {"method", "inputs",
                                                                  "defect_i", "defect_j", "n_dist", "comm"}
     canon = {a.lower(): a for a in allowed}                 # keys are case-insensitive (N_imp, Z)
     raw = {canon.get(k, k): v for k, v in raw.items()}
     unknown = sorted(set(raw) - allowed)
+    renamed = {"vertex": "vertex_projection", "vertices": "vertex_field"}
+    if set(unknown) & set(renamed):
+        raise ValueError(f"{path}: " + ", ".join(f"'{k}' was renamed '{renamed[k]}'"
+                                                 for k in unknown if k in renamed))
     if unknown:
         raise ValueError(f"{path}: unknown keys {unknown}; allowed: {sorted(allowed)}")
     runs = []
     for m, pair, n in itertools.product(methods, pairs, n_list):
         di, dj = str(pair).split("-")
         kw = dict(raw, method=str(m), defect_i=di, defect_j=dj, n_dist=int(n), inputs=inputs)
-        m_ = ojd.canonical_method(str(m))
-        if m_ not in REFERENCE_METHODS:          # e.g. rkky in a scan with reference both
+        m_ = str(m).lower().strip()
+        m_ = m_ if m_ == "lambda_scan" else ojd.canonical_method(m_)
+        if m_ not in REFERENCE_METHODS + ("lambda_scan",):   # e.g. rkky in a scan with reference both
             kw.pop("reference", None)
         if METHODS.get(m_) == "DFTDevice" or kw.get("periodic"):
             kw["downfold"] = False               # adatoms are explicit in the DFT devices
+        elif m_ in ("liechtenstein_sup", "frozen_sup"):
+            kw.pop("downfold", None)             # always folded (downfold is an rkky option)
         runs.append(kw)
     return dict(inputs=inputs, runs=runs, mpi=mpi)
 

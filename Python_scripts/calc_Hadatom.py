@@ -7,8 +7,9 @@ Requires the OpenJij modules (oj_device, oj_exchange, oj_parallel, oj_periodic, 
 the Python path. Select exactly ONE METHOD below, then run:
     mpirun -np 8 python calc_Hadatom.py [DEFECT_I DEFECT_J N_DIST BASIS METHOD]
 
-The same calculations can be run from an input file: python openjij_run.py input.in
-(see examples/*.in). The workflow downfolds the adatoms internally.
+The same calculations can be run from an input file: python ../Modules/openjij_run.py input.in
+(see the *.in files of this folder). The superposition methods fold the adatoms into the carbons
+they bind to (downfold); for rkky it is an option (DOWNFOLD below).
 """
 from pathlib import Path
 import matplotlib
@@ -29,25 +30,26 @@ HOME = Path("/home/cluster_mount/J_GNRs")
 CC_FILE = "/home/Magnetic_Interactions/OpenJij/CC_40eV.TSCCEQ-Elec"
 METHODS = {
     "rkky": "rkky",
-    "rkky_sup": "rkky_sup",
-    "lkag_sup": "liechtenstein_sup",
+    "lkag_sup": "liechtenstein_sup",          # (rkky_sup was removed on 10 Dec 2026)
     "lkag": "liechtenstein",
     "frozen": "frozen",               # frozen-potential energy curve, two-defect DFT device
     "frozen_sup": "frozen_sup",       # same on the superposition
 }
 
 # Method
-METHOD = "rkky"              # rkky, rkky_sup, lkag_sup, lkag, frozen, frozen_sup
+METHOD = "rkky"              # rkky, lkag_sup, lkag, frozen, frozen_sup
 BASIS = "pz+dpi+dz2[5]"      # pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2 (dz2 within 5 Ang of the anchors; "pz+dpi+dz2[6]" sets R), full
 N_IMP = 5
 N_BUFFER = 1
 NK = (1, 0, 0)
 ALIGN = "vb"
-DOWNFOLD = True
+DOWNFOLD = True               # rkky only: True (default) vertex Delta_CC + Sigma_A^up - Sigma_A^dn
+                             # (adatom s-d coupling, textbook RKKY), False: Delta_CC only;
+                             # lkag_sup / frozen_sup always fold; DFT methods never fold
 
 # Vertex regions (all methods): disjoint, never overlapping
 REGION = "disjoint"            # disjoint (default), radius, square, atom_mask
-REGION_ASSIGN = "nearest"           # None -> 'dominant' (rkky, rkky_sup, lkag_sup) / 'nearest' (DFT devices)
+REGION_ASSIGN = "nearest"           # None -> 'dominant' (rkky, lkag_sup) / 'nearest' (DFT devices)
 REGION_WEIGHT = "delta"        # 'delta' (||H_up-H_dn|| per atom, eV) or 'mulliken' (|m_a|, muB)
 REGION_WMIN = 1e-3             # threshold: 1e-3 eV (1 meV, recommended) for 'delta';
                                # fast option: REGION_WEIGHT='mulliken' with 1e-3 muB
@@ -56,15 +58,17 @@ SPARSITY_ATOL = 1e-6           # eliminate_zeros tolerance for every H/S read
 LONGITUDINAL = False           # lkag, lkag_sup: also the same-spin kernel P (run.result.P_meV)
 FROZEN_REGION = "j"            # frozen methods: region whose exchange field is rotated
 N_ANGLES = 8                   # frozen methods: angles in (0, pi) (harmonics 1..N_ANGLES)
-VERTEX = "full"                # 'full' (whole region block of H_up-H_dn) or 'onsite' (TB2J-style)
-SUP_VERTICES = "region"        # single-defect methods (rkky, rkky_sup, lkag_sup, frozen_sup):
+VERTEX_PROJECTION = "lp"       # 'lp' (default: Local Projection, region block + half of the bonds
+                               # crossing its surface), 'block' (region block only) or 'atomic'
+                               # (atomic on-site blocks, TB2J-style; not with folded adatoms)
+VERTEX_FIELD = "region"        # single-defect methods (rkky, lkag_sup, frozen_sup):
                                # 'region' (default: whole region rotates, LKAG/DFT definition) or
                                # 'own' (own single-defect field, textbook RKKY); DFT methods: region
 
 # Magnetic reference
 # lkag / frozen (two-defect DFT files): 'FM', 'AFM' or 'both' (two independent runs)
 LKAG_REFERENCE = "both"
-# rkky / rkky_sup / lkag_sup / frozen_sup (superposition of the single-defect files): 'FM', 'AFM'
+# rkky / lkag_sup / frozen_sup (superposition of the single-defect files): 'FM', 'AFM'
 # (defect j reversed), 'auto' (FM on the same sublattice, AFM on opposite ones) or 'both'.
 # NOTE: with 'both' the two runs are independent; combine them yourself:
 #   J' = (J_FM + J_AFM)/2 (bilinear, compare with the DFT energies),
@@ -120,7 +124,7 @@ elif len(sys.argv) != 1:
 
 # Output
 IS_DFT_DEVICE = METHOD in ("lkag", "frozen")
-EFFECTIVE_DOWNFOLD = DOWNFOLD and not IS_DFT_DEVICE
+EFFECTIVE_DOWNFOLD = False if IS_DFT_DEVICE else (DOWNFOLD if METHOD == "rkky" else True)
 
 folder = Path("Examples/HydrogenAdatomInGNR") / f"{BASIS}_{METHOD}"
 results_name = f"Results_{DEFECT_I}_{DEFECT_J}_n{N_DIST}"
@@ -136,12 +140,11 @@ if METHOD in ("lkag", "frozen") and LKAG_REFERENCE == "AFM":
     results_name += "_AFMref"
 if METHOD in ("frozen", "frozen_sup"):
     results_name += f"_rot{FROZEN_REGION}"
-if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") and SUP_REFERENCE.upper() in ("AFM", "AUTO"):
+if METHOD in ("rkky", "lkag_sup", "frozen_sup") and SUP_REFERENCE.upper() in ("AFM", "AUTO"):
     results_name += "_AFMref" if SUP_REFERENCE.upper() == "AFM" else "_autoref"
-if VERTEX == "onsite":
-    results_name += "_onsite"
-if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup"):
-    results_name += f"_{SUP_VERTICES}"
+results_name += {"lp": "_lp", "atomic": "_atomic"}.get(VERTEX_PROJECTION, "")   # as run_exchange
+if METHOD in ("rkky", "lkag_sup", "frozen_sup"):
+    results_name += f"_{VERTEX_FIELD}"
 
 
 SAVE_DOS = False                      # DOS computed with all MPI ranks inside run_exchange
@@ -217,15 +220,15 @@ def main():
         region_assign=REGION_ASSIGN,
         region_weight=REGION_WEIGHT,
         region_wmin=REGION_WMIN,
-        vertex=VERTEX,
-        vertices=SUP_VERTICES if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") else "region",
+        vertex_projection=VERTEX_PROJECTION,
+        vertex_field=VERTEX_FIELD if METHOD in ("rkky", "lkag_sup", "frozen_sup") else "region",
         temperature_check=TEMPERATURE_CHECK,
         sparsity_atol=SPARSITY_ATOL,
         builder_kwargs={"axis": TRANSPORT_AXIS},
         **(dict(reference=LKAG_REFERENCE, periodic=PERIODIC, time_reversal=TIME_REVERSAL,
                 kgrid=KGRID) if METHOD == "lkag" else {}),
         **(dict(reference=LKAG_REFERENCE) if METHOD == "frozen" else {}),
-        **(dict(reference=SUP_REFERENCE) if METHOD in ("rkky", "rkky_sup", "lkag_sup", "frozen_sup") else {}),
+        **(dict(reference=SUP_REFERENCE) if METHOD in ("rkky", "lkag_sup", "frozen_sup") else {}),
         longitudinal=LONGITUDINAL and METHOD in ("lkag", "lkag_sup"),
         frozen_region=FROZEN_REGION,
         n_angles=N_ANGLES,
@@ -257,7 +260,7 @@ def make_plots(run):
     plot_dir = run.results_dir / "Plots"
     plot_dir.mkdir(parents=True, exist_ok=True)
 
-    save_fig(plot_setup(run), "01_device_setup", plot_dir)
+    save_fig(plot_setup(run)[0], "01_device_setup", plot_dir)
     if run.method in ("frozen", "frozen_sup"):
         save_fig(plot_frozen_energy(run)[0], "07_frozen_energy", plot_dir)
     for k, fig in enumerate(plot_vertices(run)):

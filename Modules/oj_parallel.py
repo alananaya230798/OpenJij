@@ -7,7 +7,7 @@
                 prepare_lead_cache / check_lead_cache decide when a cache may be reused
   Build cache   build_key / load_build / save_build: load-first cache of built devices
                 (key: settings, fingerprints of the input files, source of the builders)
-  Run folders   prepare_calculation_folder, save/load of vertices and downfolding data
+  Run folders   prepare_calculation_folder, save/load of the vertices (Delta files)
 Writes are atomic (temporary file + rename), so interrupted MPI runs never leave
 half-written files.
 """
@@ -179,27 +179,6 @@ def _tbtgf_metadata(H_device, HamL, HamR, semi_L, semi_R,
         electrode_left_sha256=_fingerprint_hamiltonian(HamL),
         electrode_right_sha256=_fingerprint_hamiltonian(HamR),
     )
-
-# Test change
-def _check_metadata(path, expected, allow_electrode_hash_mismatch=False):
-    # NEW: only electrode caches may opt into the existing hash warning.
-    with open(path) as f:
-        actual = json.load(f)
-    different_keys = [ k for k in (actual.keys() | expected.keys()) if actual.get(k) != expected.get(k)]
-    if not different_keys:
-        return False
-    hash_keys = {"electrode_left_sha256","electrode_right_sha256",}
-    if (allow_electrode_hash_mismatch and set(different_keys).issubset(hash_keys)):
-        print(f"WARNING: Electrode fingerprints differ in {path}: {different_keys}.Reusing cached self-energies.",flush=True)
-        return True
-    raise ValueError(f"Incompatible cache: {path}. Different parameters: {different_keys}")
-
-def _write_json(path, obj):
-    path = Path(path)
-    tmp = path.with_name(path.name + f'.tmp.{os.getpid()}')
-    with open(tmp, 'w') as f:
-        json.dump(obj, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
 
 def _scratch_name(tmp_dir, side, spin, ik, ie):
     return tmp_dir / f'{side}_S{spin}_K{ik:04d}_E{ie:08d}.npy'
@@ -397,27 +376,10 @@ class TBTGFProvider:
         for f in self.files:
             f._close_gf()
 
-def _fingerprint_downfold(data, device_orbs):
-    """Hash source downfolding blocks AND placement for cache compatibility."""
-    if data is None:
-        return None
-    h = hashlib.sha256()
-    for name in ("source_id", "basis", "H_idx", "C_idx"):
-        h.update(str(data.get(name, "")).encode())
-        h.update(b"\0")
-    for a in (data["c_orbs"], data["h_orbs"], device_orbs,
-              data["S_CH"], data["S_HC"], data["S_HH"],
-              data[0]["H_CH"], data[0]["H_HC"], data[0]["H_HH"],
-              data[1]["H_CH"], data[1]["H_HC"], data[1]["H_HH"]):
-        _hash_array(h, np.asarray(a))
-    return h.hexdigest()
-
 def prepare_calculation_folder(folder, H_refs, method, Di, oi, Dj, oj, E, W,
                                nk, axes, trs, spin_independent_leads,
                                orbital_resolved, prefactor, left_orbs, right_orbs,
-                               lead_eta, semi_L, semi_R, rank=0, results_name="Results",
-                               downfold=False, adatom_i=None, adatom_j=None,
-                               mapped_c_orbs_i=None, mapped_c_orbs_j=None):
+                               lead_eta, semi_L, semi_R, rank=0, results_name="Results"):
     """Write Delta_i/j and run configuration once; reject incompatible reruns."""
     folder = Path(folder)
     results_folder = folder / results_name
@@ -444,11 +406,8 @@ def prepare_calculation_folder(folder, H_refs, method, Di, oi, Dj, oj, E, W,
                 left_orbs=None if left_orbs is None else np.asarray(left_orbs).tolist(),
                 right_orbs=None if right_orbs is None else np.asarray(right_orbs).tolist(),
                 semi_L=semi_L, semi_R=semi_R, lead_eta=float(lead_eta),
-                downfold=bool(downfold),
-                adatom_i_sha256=_fingerprint_downfold(
-                    adatom_i, mapped_c_orbs_i),
-                adatom_j_sha256=_fingerprint_downfold(
-                    adatom_j, mapped_c_orbs_j))
+                # keys of the configs written before 10 Dec 2026 (DFT devices never fold)
+                downfold=False, adatom_i_sha256=None, adatom_j_sha256=None)
 
     conf_path = results_folder / "config.json"
     contour = results_folder / "contour.npz"
@@ -458,77 +417,6 @@ def prepare_calculation_folder(folder, H_refs, method, Di, oi, Dj, oj, E, W,
 
     if not contour.exists():
         _atomic_npz(contour, energies=E, contour_weights=W)
-
-def save_downfold_data(data, filename, source_id, H_idx,C_idx):
-    """
-    Save adatom downfolding data (any adatom species) independently of the device.
-    source_id : identifier/path of the original DFT Hamiltonian
-    H_idx     : adatom index in that Hamiltonian (historical name; any species)
-    C_idx     : index of the host atom bonded to the adatom
-    The file keys keep their historical names (h_orbs, S_HH, Hu_HH, ...).
-    """
-    filename = Path(filename)
-    filename.parent.mkdir(parents=True, exist_ok=True)
-
-    np.savez_compressed(
-        filename,
-
-        # Original Hamiltonian information
-        source_id=str(source_id),
-        H_idx=int(H_idx),
-        C_idx=int(C_idx),
-        basis=data["basis"],
-
-        # Original, unpruned orbital indices
-        c_orbs=data["c_orbs"],
-        h_orbs=data["h_orbs"],
-
-        # Overlap
-        S_CH=data["S_CH"],
-        S_HC=data["S_HC"],
-        S_HH=data["S_HH"],
-
-        # Spin up
-        Hu_CH=data[0]["H_CH"],
-        Hu_HC=data[0]["H_HC"],
-        Hu_HH=data[0]["H_HH"],
-
-        # Spin down
-        Hd_CH=data[1]["H_CH"],
-        Hd_HC=data[1]["H_HC"],
-        Hd_HH=data[1]["H_HH"],
-    )
-
-def load_downfold_data(filename):
-    """Load data compatible with adatom_self_energy() (old name hydrogen_self_energy)."""
-    with np.load(filename, allow_pickle=False) as f:
-        data = {
-            "source_id": str(f["source_id"].item()),
-            "H_idx": int(f["H_idx"].item()),
-            "C_idx": int(f["C_idx"].item()),
-            "basis": str(f["basis"].item()),
-
-            "c_orbs": f["c_orbs"].copy(),
-            "h_orbs": f["h_orbs"].copy(),
-
-            "S_CH": f["S_CH"].copy(),
-            "S_HC": f["S_HC"].copy(),
-            "S_HH": f["S_HH"].copy(),
-
-            0: {
-                "H_CH": f["Hu_CH"].copy(),
-                "H_HC": f["Hu_HC"].copy(),
-                "H_HH": f["Hu_HH"].copy(),
-            },
-
-            1: {
-                "H_CH": f["Hd_CH"].copy(),
-                "H_HC": f["Hd_HC"].copy(),
-                "H_HH": f["Hd_HH"].copy(),
-            },
-        }
-    return data
-
 
 # ============================================================================
 # Lead-cache policy (when cached self-energies may be reused)

@@ -11,12 +11,19 @@ on which the exchange is computed:
                           detect_heteroatoms, auto_spec, load_defects
   Vertex regions          partition (disjoint regions, 'nearest' / 'dominant' assignment,
                           weight ||H_up - H_dn||_aa or Mulliken |m_a|), mulliken_moments
+  Vertex projection       VERTEX_MODES 'lp' (Local Projection, default), 'block', 'atomic':
+                          lp_vertex, atomic_vertex (applied by oj_exchange.project_vertices)
   Electrodes              recursive_leads_from_hamiltonians (sisl RecursiveSI, Lopez Sancho
                           et al., J. Phys. F 15, 851 (1985)), align_defect_to_electrodes
-  Adatom downfolding      prepare_adatom_downfold / adatom_self_energy (Loewdin partitioning)
-  Builders                PristineTiled ('rkky'), Superposition (explicit check),
-                          SuperpositionDyson ('rkky_sup', 'liechtenstein_sup', 'frozen_sup'),
-                          DFTDevice ('liechtenstein', 'frozen')
+  Adatom downfolding      FoldedAdatom: exact Loewdin folding of an adatom onto its carbons,
+                          Sigma_A^s(z), in the superposition (see the notes above KERNEL)
+  Builders                SuperpositionDyson ('rkky', 'liechtenstein_sup', 'frozen_sup';
+                          base classes Superposition, _TiledHost), DFTDevice ('liechtenstein',
+                          'frozen')
+  Chemical potential      reference_chemical_potential (end of the contour: electrode E_F or
+                          the own Fermi level of the DFT file, gapped / metallic electrodes,
+                          TranSiesta 0 V), count of in-gap levels by Sylvester inertia,
+                          check_device_fermi_level
   Device DOS              compute_dos / dos_curves / calculate_dos_embedding / dos_dyson:
                           the same A = zS - H - Sigma as the exchange (tests of the device)
 
@@ -45,7 +52,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-__all__ = ['DFTDevice', 'DYSON_METHODS', 'Device', 'DysonSystem', 'METHOD_ALIASES', 'PristineTiled', 'REGION_MODES', 'Superposition', 'SuperpositionDyson', 'atom_delta_weights', 'build_on_root', 'canonical_method', 'check_protected', 'check_vertex', 'compute_dos', 'dos_curves', 'dos_dyson', 'electrode_tiling', 'format_moment_report', 'load_dos', 'map_single_defect_vertex', 'moments_or_none', 'mulliken_moments', 'nonmagnetic', 'onsite_vertex', 'partition', 'region_moment_report']
+__all__ = ['CHECK_MODES', 'CHEMICAL_POTENTIAL_MODES', 'DFTDevice', 'DYSON_METHODS', 'Device', 'DysonSystem', 'FermiReport', 'METHOD_ALIASES', 'REGION_MODES', 'RKKY_SUP_REMOVED', 'SuperpositionDyson', 'VERTEX_MODES', 'atom_delta_weights', 'atomic_vertex', 'canonical_method', 'check_device_fermi_level', 'check_protected', 'check_vertex', 'compute_dos', 'count_file_levels', 'dos_curves', 'dos_dyson', 'electrode_band_edges', 'electrode_info', 'electrode_summary', 'electrode_tiling', 'fermi_levels', 'format_moment_report', 'load_dos', 'load_electrodes', 'lp_vertex', 'moments_or_none', 'mulliken_moments', 'negative_inertia', 'nonmagnetic', 'partition', 'reference_chemical_potential', 'region_moment_report', 'save_electrodes', 'transiesta_info']
 
 
 # ============================================================================
@@ -114,7 +121,8 @@ def read_hamiltonian(file, atol="default", fsm="default"):
     sisl's eliminate_zeros removes a stored (i, j) element only if ALL components
     (every spin of H, in eV, and S) are <= atol. The same tolerance is used for every
     file (pristine, single-defect and two-defect), so differences such as
-    V = H_def - H_0 contain no artificial entries larger than atol.
+    V = H_def - H_0 contain no artificial entries larger than atol. It also speeds up
+    when working with sparse matrices.
     atol: 'default' -> SPARSITY_ATOL, None -> keep the file as read.
     fsm : 'default' -> FSM_CORRECTION; True removes the uniform spin splitting of a
           fixed-spin-moment file (two Fermi levels in its SIESTA output, see
@@ -133,27 +141,8 @@ def read_hamiltonian(file, atol="default", fsm="default"):
             FSM_LOG[str(file)] = (up, dn)
     return H
 
-def find_C_with_outofplane_H(struct, cutoff=1.2, z_thresh=0.3):
-    """Find carbons bonded to H atoms that are displaced in z."""
-    defect_idx = []
-    for i, atom in enumerate(struct.atoms):
-        if atom.symbol == "C":
-            neighbors = struct.close(i, R=cutoff)
-            for j in neighbors:
-                if struct.atoms[j].symbol == "H":
-                    dz = struct.xyz[j, 2] - struct.xyz[i, 2]
-                    if abs(dz) > z_thresh:  # out of plane
-                        defect_idx.append(i)
-                        break
-    return sorted(set(defect_idx))
-
-def get_Delta_orbital_atoms(
-    H,
-    Delta,
-    orbital="pz",
-    orb_host=None,
-    zeta=None,
-):
+# Per-atom diagonal splitting of a vertex (oj_plot.plot_vertices, quantity='diagonal')
+def get_Delta_orbital_atoms(H, Delta, orbital="pz", orb_host=None, zeta=None):
     """
     Calculate orbital-resolved diagonal spin splitting per atom.
 
@@ -192,13 +181,13 @@ def get_Delta_orbital_atoms(
     """
 
     orbital_types = {
-        "s": {(0, 0)},
-        "px+py": {(1, 1),(1,-1)},
-        "pz": {(1, 0)},
-        "dxy": {(2, -2)},
-        "dyz": {(2, -1)},
-        "dz2": {(2, 0)},
-        "dxz": {(2, 1)},
+        "s": {(0, 0)},              # important for adatoms
+        "px+py": {(1, 1),(1,-1)},   # important for adatoms
+        "pz": {(1, 0)},             # for carbon pi orbitals
+        "dxy": {(2, -2)},            
+        "dyz": {(2, -1)},            # for carbon pi orbitals
+        "dz2": {(2, 0)},               
+        "dxz": {(2, 1)},             # for carbon pi orbitals
         "dx2-y2": {(2, 2)},
         "dz": {(2, -1),(2,0), (2, 1)}, # dz2 important for adatoms
         "d": {(2, m) for m in range(-2, 3)},
@@ -246,10 +235,10 @@ def get_Delta_orbital_atoms(
 # ---------------------------------------------------------------------------
 # Orbital bases
 # ---------------------------------------------------------------------------
-# 'pz1'          first-zeta pz on every heavy atom
-# 'pz'           all pz
-# 'pz+dz'        pz + dxz + dyz + dz2
-# 'pz+dpi'       pz + dxz + dyz (the pi-like d orbitals)
+# 'pz1'          first-zeta pz on every C atom
+# 'pz'           all C pz orbitals 
+# 'pz+dz'        pz + dxz + dyz + dz2 important for chemical description of the adatom
+# 'pz+dpi'       pz + dxz + dyz (the pi-like d orbitals). Good for describing the carbon system
 # Local bases: pz + dxz + dyz everywhere (odd under the ribbon plane: the pi system) plus a
 # LOCAL SET of plane-even orbitals on the heavy atoms near each defect anchor:
 # 'pz+dpi+dz2'   local set {dz2}
@@ -262,19 +251,11 @@ def get_Delta_orbital_atoms(
 #                neighbours, 0 for sp2, 19.47 deg for sp3). H on the 11-AGNR: anchor 14.1,
 #                first shell 2.6-2.8, then <= 1.3 deg decaying with noise; 0.5 deg gives
 #                R = 3.84 Ang (anchor + 4 shells) in the single- and two-defect files.
-#   Physics: in a flat sp2 host the plane-even orbitals (s, px, py, dz2, dxy, dx2-y2) are
-#   decoupled from the pi orbitals by the mirror symmetry z -> -z, so pz + dxz + dyz is
+#   Physics of the basis set choice: in a flat sp2 host the plane-even orbitals (s, px, py, dz2, dxy, dx2-y2) 
+#   are decoupled from the pi orbitals by the mirror symmetry z -> -z, so pz + dxz + dyz is
 #   exact there. An adatom makes its host carbon sp3 and puckers the lattice (here up to
 #   0.48 Ang): the mirror symmetry is broken locally and the C-H bond needs plane-even
-#   orbitals. Two-defect H-adatom tests (11-AGNR, n_dist = 3, FM and AFM references,
-#   against the full SZP basis): pz + dxz + dyz alone is 24-67 % off; dz2 alone (any R)
-#   2.4-3.6 %; s + px + py without dz2 1.2-4.6 %; the sigma set within 3 Ang 0.3-3.2 %
-#   (H0-H1 0.3-0.6 %), converged in R from the third neighbour shell (2.84 Ang): R = 2.6
-#   is 0.3-0.6 % from the converged J, R = 3, 3.84 ('[opt]'), 5 agree to 0.15 %; dxy and
-#   dx2-y2 change nothing (7 Dec 2026, tests/Sigma_basis_tests.ipynb). The rest is the edge H
-#   atoms, which these bases do not keep (their 2p orbitals couple to the edge pi system).
-#   rkky (pristine G0) does not depend on the local set at all: in the flat host G0 never
-#   connects a local orbital to the other defect.
+#   orbitals.
 # 'full'         every atom and orbital
 BASES = ("pz1", "pz", "pz+dz", "pz+dpi", "pz+dpi+dz2", "pz+dpi+sigma", "full")
 
@@ -328,7 +309,7 @@ def host_basis(basis) -> str:
     return name
 
 def find_dz2_centres(H, z_thresh: float = 0.3, bond: float = 1.6):
-    """Automatic centres of the local dz2 set (atom indices of H): the heavy atom bonded to
+    """Automatic centres of the local dz2 set (atom indices of H): the C atom bonded to
     every out-of-plane adatom (H, ...) and every heavy atom that is not carbon."""
     g = H.geometry if hasattr(H, "geometry") else H
     Z = np.asarray(g.atoms.Z)
@@ -538,18 +519,10 @@ def trim_local(H, keep_atoms=(), lset=LOCAL_SETS["pz+dpi+dz2"]):
     H_new.reduce()
     return H_new
 
-def trim_dz2(H, keep_atoms=()):
-    """trim_local for the dz2 local set (kept for existing scripts)."""
-    return trim_local(H, keep_atoms, LOCAL_SETS["pz+dpi+dz2"])
-
 def has_local(H, lset=LOCAL_SETS["pz+dpi+dz2"]) -> bool:
     """True if every heavy atom of H carries every orbital of the local set lset."""
     heavy = _heavy(H.geometry)
     return all(lset <= {(int(o.l), int(o.m)) for o in H.atoms[ia].orbitals} for ia in heavy)
-
-def has_dz2(H) -> bool:
-    """True if every heavy atom of H carries a dz2 orbital."""
-    return has_local(H, LOCAL_SETS["pz+dpi+dz2"])
 
 def _basis_orbitals(atom, name, local):
     """Indices of the orbitals of one heavy atom kept by basis `name` (local: the atom
@@ -1301,7 +1274,7 @@ def recursive_leads_from_hamiltonians(
     no = H_device.no
     def provider(z, k, spin=None):
         # Spin is only needed for magnetic electrodes
-        # NEW: only pass a spin index to electrodes that have two channels.
+        # only pass a spin index to electrodes that have two channels.
         kwL = {"spin": (0 if spin is None else int(spin))} if polarized_leads and HamL.spin.is_polarized else {}
         kwR = {"spin": (0 if spin is None else int(spin))} if polarized_leads and HamR.spin.is_polarized else {}
         # Calculate electrode self-energies at energy z and k-point
@@ -1408,224 +1381,6 @@ def kpoint_text(kvals, kw=None, nk=None, trs=False):
         return "Gamma only (1)"
     txt = f"{len(kvals)}" + (f" (Monkhorst-Pack nk={tuple(nk)})" if nk is not None else "")
     return txt + (", time-reversal folding" if trs else "")
-
-def get_R0_block(H, dim):
-    """Return R=(0,0,0) block of a sisl Hamiltonian component."""
-    no = H.no
-    isc0 = H.geometry.sc_index([0, 0, 0])
-    M = H.tocsr(dim=dim)
-    return M[:, isc0 * no:(isc0 + 1) * no].tocsr()
-
-def select_retained_orbitals(H, adatom_idx, basis="pz", dz2_centres=None, dz2_atoms=None):
-    """
-    Select retained orbitals in the ORIGINAL full DFT indexing (all atoms except the
-    adatom(s) `adatom_idx`: one index or a sequence, of any species).
-    pz1  : first-zeta pz
-    pz   : all pz
-    pz+dz: all pz + d orbitals with m=-1,0,1
-    pz+dpi: all pz + dxz + dyz
-    pz+dpi+dz2[R]  : pz + dxz + dyz, dz2 within R of the anchors (dz2_centres; None ->
-           find_dz2_centres(H), which contains the heavy atom bonded to the adatom)
-    pz+dpi+sigma[R]: pz + dxz + dyz, s + px + py + dz2 within R of the anchors
-           (R may be ('opt', tol): radius from the puckering)
-    all  : all orbitals except those of the adatom
-    """
-    name, radius = parse_basis(basis)
-    basis = "all" if name == "full" else name
-    lset = LOCAL_SETS.get(name, frozenset())
-    if name not in LOCAL_SETS:
-        local = set()
-    elif dz2_atoms is not None:
-        local = set(int(a) for a in dz2_atoms)
-    else:
-        local = local_dz2_atoms(H, radius, dz2_centres, lset)
-    g = H.geometry
-    retained_orbs = []
-    excluded = {int(a) for a in np.atleast_1d(adatom_idx)}
-
-    for ia in range(g.na):
-        if ia in excluded:
-            continue
-
-        atom = g.atoms[ia]
-        atom_orbs = g.a2o(ia, all=True)
-
-        for io, orb in zip(atom_orbs, atom.orbitals):
-
-            pz = (orb.l == 1 and orb.m == 0)
-            dpi = (orb.l == 2 and orb.m in (-1, 1))
-            dz2 = _is_dz2(orb)
-
-            if basis == "all":
-                keep = True
-            elif basis == "pz1":
-                keep = pz and orb.zeta == 1
-            elif basis == "pz":
-                keep = pz
-            elif basis == "pz+dz":
-                keep = pz or dpi or dz2
-            elif basis == "pz+dpi":
-                keep = pz or dpi
-            else:                                   # local bases
-                keep = pz or dpi or (ia in local and _in_set(orb, lset))
-
-            if keep:
-                retained_orbs.append(int(io))
-
-    return np.asarray(retained_orbs, dtype=int)
-
-def prepare_adatom_downfold(H, adatom_idx, Z=None, basis="pz", dz2_atoms=None, verbose=False):
-    """
-    Prepare the local downfolding matrices of one adatom or a group of adatoms (any
-    species, any number of orbitals): all their orbitals A are folded together into the
-    retained orbitals C they couple to (Loewdin partitioning, P.-O. Loewdin, J. Chem.
-    Phys. 19, 1396 (1951); exact at every z):
-        Sigma_A(z) = (H_CA - z S_CA) (z S_AA - H_AA)^(-1) (H_AC - z S_AC).
-    Folding a group together keeps the adatom-adatom blocks (e.g. an H dimer).
-
-    H          : full spin-polarized sisl Hamiltonian
-    adatom_idx : index (or sequence of indices) of the adatom(s) to eliminate (full DFT file)
-    Z          : expected atomic number or symbol of the adatom (checked); None -> any
-    basis      : pz1, pz, pz+dz, pz+dpi, pz+dpi+dz2[R], full
-
-    Returns local blocks and original orbital indices. The dictionary keys keep their
-    historical names ('h_orbs' = adatom orbitals, blocks '*_CH', '*_HC', '*_HH' =
-    carbon-adatom, adatom-carbon, adatom-adatom), so saved downfolding files stay valid.
-    """
-    if verbose:
-        print("Preparing adatom downfolding", flush=True)
-
-    if not H.spin.is_polarized:
-        raise ValueError("A collinear spin-polarized H is required.")
-
-    idx = [int(a) for a in np.atleast_1d(adatom_idx)]
-    Zs = [int(H.geometry.atoms[a].Z) for a in idx]
-    if Z is not None:
-        Zexp = int(Z) if isinstance(Z, (int, np.integer)) else int(sisl.PeriodicTable().Z(str(Z)))
-        for a, Zat in zip(idx, Zs):
-            if Zat != Zexp:
-                raise ValueError(f"atom {a} has Z={Zat}, expected the adatom Z={Zexp}.")
-    Zat = Zs[0] if len(set(Zs)) == 1 else tuple(Zs)
-    h = np.concatenate([np.asarray(H.geometry.a2o(a, all=True), dtype=int) for a in idx])
-    orb_all = select_retained_orbitals(H, idx, basis, dz2_atoms=dz2_atoms)
-
-    # R=0 Hamiltonian and overlap
-    Hu = get_R0_block(H, 0) #up
-    Hd = get_R0_block(H, 1) #dn
-
-    if H.non_orthogonal:
-        if verbose:
-            print("Overlap matrix was found")
-        S = get_R0_block(H, H.dim - 1)
-    else:
-        if verbose:
-            print("No overlap matrix was found")
-        S = eye(H.no, format="csr")
-
-    def block(M, rows, cols):
-        return M[rows, :][:, cols].toarray()
-
-    # Keep only orbitals directly coupled to this adatom.
-    # This makes Sigma_A small, even for a large ribbon.
-    active = np.zeros(len(orb_all), dtype=bool)
-
-    for M in (Hu, Hd, S):
-        active |= np.any(block(M, orb_all, h) != 0, axis=1)
-        active |= np.any(block(M, h, orb_all) != 0, axis=0)
-
-    orb = orb_all[active]
-
-    if len(orb) == 0:
-        raise ValueError("No retained orbitals couple to the adatom.")
-
-
-    if verbose:
-        print(f"Total retained orbitals: {len(orb_all)}")
-        print(f"Orbitals coupled to adatom: {len(orb)}")
-        print(f"Adatom orbitals: {len(h)} (Z={Zat})", flush=True)
-
-    data = {
-        "basis": basis,
-        "Z": Zat,
-        "c_orbs": orb,
-        "h_orbs": h,
-        "S_CC": block(S, orb, orb),
-        "S_CH": block(S, orb, h),
-        "S_HC": block(S, h, orb),
-        "S_HH": block(S, h, h),
-    }
-
-    for spin, Hs in enumerate((Hu, Hd)):
-        data[spin] = {
-            "H_CC": block(Hs, orb, orb),
-            "H_CH": block(Hs, orb, h),
-            "H_HC": block(Hs, h, orb),
-            "H_HH": block(Hs, h, h),
-        }
-    return data
-
-def adatom_self_energy(z, data, spin):
-    """Self-energy of a downfolded adatom (any species) on its coupled orbitals."""
-    d = data[spin]
-    A = d["H_CH"] - z * data["S_CH"]
-    B = z * data["S_HH"] - d["H_HH"]
-    C = d["H_HC"] - z * data["S_HC"]
-    # Gcc=(zScc - Hcc -Simga_h)
-    #sigma_h=(Hch-zSch)(zS_hh-H_hh)-1(Hhc-zHhc)
-    # A (B-1 C)
-    return A @ np.linalg.solve(B, C)
-
-def effective_delta(z, Delta_CC, data):
-    """Spin splitting including the adatom downfolding."""
-    Sigma_up = adatom_self_energy(z, data, 0)
-    Sigma_dn = adatom_self_energy(z, data, 1)
-    return Delta_CC + (Sigma_up - Sigma_dn), (Sigma_up - Sigma_dn)
-
-def test_downfold(data, z=0.2 + 0.05j):
-    nc = len(data["c_orbs"])
-    for spin in (0, 1):
-        d = data[spin]
-        A = z * data["S_CC"] - d["H_CC"]
-        B = z * data["S_CH"] - d["H_CH"]
-        C = z * data["S_HC"] - d["H_HC"]
-        D = z * data["S_HH"] - d["H_HH"]
-        # Green function before eliminating H
-        M = np.block([[A, B], [C, D]])
-        # Gcc Gch
-        # Ghc Ghc
-        G_full = np.linalg.inv(M)[:nc, :nc]
-        # Green function after eliminating the adatom
-        Sigma = adatom_self_energy(z, data, spin)
-        G_eff = np.linalg.inv(A - Sigma)
-        error = np.linalg.norm(G_full - G_eff) / np.linalg.norm(G_full)
-        print(f"Spin {spin}: relative error = {error:.3e}")
-        assert error < 1e-10
-    print("Downfolding test passed")
-
-def check_adatom_supercell_blocks(H, adatom_idx, basis="pz"):
-    """Print the norms of the adatom-host blocks in every supercell (any adatom)."""
-    g = H.geometry
-    no = H.no
-
-    h = np.concatenate([np.asarray(g.a2o(a, all=True), dtype=int) for a in np.atleast_1d(adatom_idx)])
-    c = select_retained_orbitals(H, adatom_idx, basis)
-
-    Hu = H.tocsr(dim=0)
-    Hd = H.tocsr(dim=1)
-    S = H.tocsr(dim=H.dim - 1) if H.non_orthogonal else None
-
-    for R in g.sc_off:
-        isc = int(g.sc_index(R))
-        hc = isc * no + c
-        hh = isc * no + h
-        print(f"\nR = {tuple(R)}")
-        for name, M in (("Hu", Hu), ("Hd", Hd), ("S", S)):
-            if M is None:
-                continue
-            H_HC = M[h, :][:, hc].toarray()
-            H_HH = M[h, :][:, hh].toarray()
-            print(f"{name}: "f"||HC|| = {np.linalg.norm(H_HC):.6f}, "  f"||HH|| = {np.linalg.norm(H_HH):.6f}" )
-
 
 def align_defect_to_electrodes(
     H_def,
@@ -1793,7 +1548,7 @@ def align_defect_to_electrodes(
     else:
         H_dn = H_up
 
-    # NEW: compare the spin averages for energy alignment.
+    # compare the spin averages for energy alignment.
     H_ref_mat = 0.5 * (H_ref_up + H_ref_dn)
     H_avg = 0.5 * (H_up + H_dn)
 
@@ -1822,7 +1577,7 @@ def align_defect_to_electrodes(
             - H_dn.diagonal()[def_orbs]
         )
 
-        # NEW: compare device and electrode spin splitting.
+        # compare device and electrode spin splitting.
         ref_spin_split = (
             H_ref_up.diagonal()[ref_orbs]
             - H_ref_dn.diagonal()[ref_orbs]
@@ -1890,7 +1645,7 @@ def align_defect_to_electrodes(
         max_spin_elec = np.max(np.abs(dH0.data)) if dH0.nnz else 0.0
     else:
         max_spin_elec = 0.0
-    # NEW: maximum spin splitting within each terminal block
+    # Maximum spin splitting within each terminal block
     def max_spin_block(orbitals):
         dH = (H_up - H_dn)[orbitals, :][:, orbitals].tocsr()
         return float(np.max(np.abs(dH.data))) if dH.nnz else 0.0
@@ -1911,8 +1666,8 @@ def align_defect_to_electrodes(
         "rms_onsite_right": rms_R,
         "spin_splitting_left": spin_L,
         "spin_splitting_right": spin_R,
-        "spin_mismatch_left": spin_mismatch_L,    # NEW
-        "spin_mismatch_right": spin_mismatch_R,   # NEW
+        "spin_mismatch_left": spin_mismatch_L,    
+        "spin_mismatch_right": spin_mismatch_R,   
         "max_dH_left": dh_L,
         "max_dH_right": dh_R,
         "max_dS_left": ds_L,
@@ -2612,25 +2367,6 @@ def load_defects(config: Dict[str, dict], base_dir=None) -> Dict[str, DefectSpec
         specs[label] = _TYPES[kind](label=label, file=path, **entry)
     return specs
 
-def from_legacy_heteroatom(label: str, entry: dict, Z=5) -> Heteroatom:
-    """Convert an old defect_dict entry {'idx', 'file', 'boron_ordinal'}.
-
-    All atoms with atomic number Z in the file form the defect, the anchor is
-    the `boron_ordinal`-th of them (old behaviour) and 'idx' is the host site.
-    """
-    Zn = _as_Z(Z)
-    g = read_geometry(entry["file"])
-    indices = [int(i) for i in np.flatnonzero(g.atoms.Z == Zn)]
-    if not indices:
-        raise ValueError(f"{label}: no {_symbol(Zn)} atoms in {entry['file']}")
-    ordinal = int(entry.get("boron_ordinal", 0))
-    if not 0 <= ordinal < len(indices):
-        raise ValueError(f"{label}: boron_ordinal={ordinal} but {entry['file']} "
-                         f"has {len(indices)} {_symbol(Zn)} atom(s): {indices}")
-    anchor = indices[ordinal]
-    return Heteroatom(label, entry["file"], indices, Z=Zn, anchor=anchor,
-                      host_site=entry.get("idx"))
-
 def auto_spec(label: str, file, kind: str = "adatom", host_site: Optional[int] = None,
               **detect_kwargs) -> DefectSpec:
     """Spec of the single defect in `file`, detected automatically (expect=1)."""
@@ -2653,36 +2389,6 @@ def pruned_index(original_atoms, atom: int) -> int:
         raise ValueError(f"Atom {atom} was removed by the basis pruning")
     return int(pos[0])
 
-def defect_distance(host_geometry, host_anchors, resolved) -> float:
-    """Center-to-center distance of two placed defects (Å).
-
-    host_anchors : host atom indices where the two anchors are placed.
-    resolved     : the two ResolvedDefect objects.
-    """
-    ri = host_geometry.xyz[host_anchors[0]] + resolved[0].center_offset
-    rj = host_geometry.xyz[host_anchors[1]] + resolved[1].center_offset
-    return float(np.linalg.norm(rj - ri))
-
-def describe(file, axis=0, z_thresh=0.3) -> None:
-    """Print adatom and heteroatom candidates of a DFT file."""
-    g = read_geometry(file)
-    print(f"{file}: {g.na} atoms, species "
-          + ", ".join(f"{_symbol(z)}x{n}" for z, n in
-                      zip(*np.unique(g.atoms.Z, return_counts=True))))
-    adatom_idx = set()
-    for z in np.unique(g.atoms.Z):                 # adatoms of every species (H, F, O, ...)
-        if int(z) == 6:
-            continue
-        for spec in detect_adatoms(file, species=int(z), z_thresh=z_thresh, axis=axis):
-            adatom_idx.update(spec.indices)
-            print(" ", spec.resolve())
-    others = [int(z) for z in np.unique(g.atoms.Z) if z in HEAVY_Z and z != 6]
-    if others:
-        for spec in detect_heteroatoms(file, Z=others, axis=axis):
-            if not set(spec.indices) & adatom_idx:      # out-of-plane adatoms are not substitutions
-                print(" ", spec.resolve())
-
-
 # ============================================================================
 # Vertex regions and Mulliken moments
 # ============================================================================
@@ -2694,14 +2400,13 @@ def describe(file, axis=0, z_thresh=0.3) -> None:
 #            costs nothing, and additive: LP(region) = sum of the atomic LPs of its atoms, so
 #            J_ij = sum_{a in i, b in j} J_ab exactly. The vertex lives on the region plus one
 #            bond shell (its support); the supports of i and j share the half i-j bonds.
-#   'block'  P_i X P_i (eq. 99 with A = region; called 'full' before 8 Dec 2026): bonds that
-#            cross a region surface belong to no region and never rotate (sum rule violated by
-#            their weight; <= 0.5 % of J with the default regions, tests/LP_vertex_tests).
-#   'atomic' atomic on-site blocks sum_a P_a X P_a (TB2J's on-site projection; 'onsite' before
-#            8 Dec 2026). Drops every inter-atomic bond, also inside the region (C-H bond of
-#            an adatom): J -13 to -28 %, sum rule broken by 70-2500 % for H adatoms.
+#   'block'  P_i X P_i (eq. 99 with A = region): bonds that cross a region surface belong to no
+#            region and never rotate (sum rule violated by their weight; <= 0.5 % of J with the
+#            default regions, tests/LP_vertex_tests).
+#   'atomic' atomic on-site blocks sum_a P_a X P_a (TB2J's on-site projection). Drops every
+#            inter-atomic bond, also inside the region (C-H bond of an adatom): J -13 to -28 %,
+#            sum rule broken by 70-2500 % for H adatoms.
 VERTEX_MODES = ("lp", "block", "atomic")
-VERTEX_ALIASES = {"full": "block", "onsite": "atomic", "local": "lp", "local_projection": "lp"}
 VERTEX_TEXT = {
     "lp": "Local Projection: region block + 1/2 of the bonds crossing its surface",
     "block": "region block P X P (bonds crossing the surface dropped)",
@@ -2936,12 +2641,10 @@ def format_moment_report(rep: dict, labels=("i", "j")) -> str:
 # Vertex blocks
 # ---------------------------------------------------------------------------
 def check_vertex(vertex: str) -> str:
-    """Canonical vertex projection: 'lp', 'block' or 'atomic' (old names 'full' -> 'block',
-    'onsite' -> 'atomic' are accepted)."""
-    v = VERTEX_ALIASES.get(str(vertex).lower().strip(), str(vertex).lower().strip())
+    """Vertex projection name: 'lp', 'block' or 'atomic' (VERTEX_MODES)."""
+    v = str(vertex).lower().strip()
     if v not in VERTEX_MODES:
-        raise ValueError(f"vertex must be one of {VERTEX_MODES} (aliases {VERTEX_ALIASES}), "
-                         f"not {vertex!r}")
+        raise ValueError(f"vertex must be one of {VERTEX_MODES}, not {vertex!r}")
     return v
 
 def lp_weights(rows, cols, inside):
@@ -2957,7 +2660,7 @@ def lp_vertex(X, region, block=None, tol: float = 0.0):
     X      : (n, n) exchange field (sparse or dense), the index space of `region`
     region : orbital indices of the region (in X's index space)
     block  : optional (len(region), len(region)) block that replaces P X P (the own
-             single-defect vertex of vertices='own'); the crossing bonds come from X
+             single-defect vertex of vertex_field='own'); the crossing bonds come from X
     tol    : |X_ab| <= tol is not a bond (keeps the support from growing on numerical noise)
     Returns dict(D, support, region, pos, Xr, Xc, share):
       D       (len(support),)*2 CSR, the LP vertex on its support (sorted orbitals)
@@ -3000,9 +2703,9 @@ def surface_share(X, region, tol: float = 0.0) -> float:
     """||bonds of X crossing the surface of `region`||_F / ||P X P||_F."""
     return lp_vertex(X, region, tol=tol)["share"]
 
-def onsite_vertex(D, atoms):
+def atomic_vertex(D, atoms):
     """Keep only the atomic on-site blocks of a vertex (TB2J-style exchange field;
-    vertex='atomic').
+    vertex_projection='atomic').
 
     D     : (n, n) vertex on n orbitals (sparse or dense)
     atoms : (n,) atom index of every orbital
@@ -3017,7 +2720,6 @@ def onsite_vertex(D, atoms):
     keep = atoms[M.row] == atoms[M.col]
     return sparse.csr_matrix((M.data[keep], (M.row[keep], M.col[keep])), shape=M.shape)
 
-atomic_vertex = onsite_vertex          # vertex='atomic' (name since 8 Dec 2026)
 
 
 # ============================================================================
@@ -3030,27 +2732,46 @@ atomic_vertex = onsite_vertex          # vertex='atomic' (name since 8 Dec 2026)
 #     result = calculate_exchange(**device.exchange_kwargs(method), energies=En, ...)
 # The builder defines where the data come from; the method defines the kernel.
 #   method              builder             propagator               vertices (default 'region')
-#   rkky                SuperpositionDyson  pristine G0              carbon blocks of Delta^sup per region
-#   rkky_sup            SuperpositionDyson  H0 + V_i + V_j (Dyson)   + linear adatom term (downfold)
-#   liechtenstein_sup   SuperpositionDyson  H0 + U_i,s + U_j,s       + Sigma_A^up - Sigma_A^dn (downfold)
+#   rkky                SuperpositionDyson  pristine G0              carbon Delta per region (+ Sigma_A^up - Sigma_A^dn, downfold=True)
+#   liechtenstein_sup   SuperpositionDyson  H0 + U_i,s + U_j,s       carbon Delta + Sigma_A^up - Sigma_A^dn (always folded)
 #   liechtenstein       DFTDevice           two-defect DFT (FM/AFM)  Delta of that device in each region
 #   frozen / frozen_sup as liechtenstein / liechtenstein_sup, rotation of one region (oj_exchange)
-# The three single-defect methods are the successive approximations of ONE assembled pair
-# model, H^s = H0 + sum_x [V_x + s Delta_x / 2] (8 Dec 2026, docs/derivations.pdf):
+# The vertex of each region is projected by vertex = 'lp' (default), 'block' or 'atomic'
+# (VERTEX_MODES, oj_exchange.project_vertices).
+# The single-defect methods work on ONE assembled pair model,
+# H^s = H0 + sum_x [V_x + s Delta_x / 2] (8 Dec 2026, docs/derivations.pdf):
 #   liechtenstein_sup  exact in Delta, small rotation angles (force theorem, frozen fields);
-#   rkky_sup           its weak-field limit: second order in Delta around the spin-averaged
-#                      superposition G_V (chemical scattering V_x resummed);
-#   rkky               rkky_sup without the chemical scattering (V_x -> 0, G_V -> G0).
-# Downfolded adatoms (Loewdin partitioning, exact): G of the carbons carries Sigma_A; the
-# vertex carries the adatom's splitting as seen from the carbons. Expanding the explicit-
-# adatom kernel to the order of each method gives
-#   liechtenstein_sup  Delta_CC + Sigma_A^up(z) - Sigma_A^dn(z)          (all orders, exact)
-#   rkky_sup           Delta_CC + dCA g R + P g dAC + P g dAA g R        (first order, exact
-#                      at second order; P, g, R of the spin-averaged blocks)
-#   rkky               Delta_CC only: G0 does not couple the adatom to the carbons, so the
-#                      adatom enters only through the splitting it induced on them.
-# PristineTiled (pristine G0, own vertices, optional 'dressed' adatom vertex) is kept for
-#   direct use and tests; run_exchange no longer uses it.
+#   rkky               second order around the pristine host G0 (textbook RKKY).
+# Downfolded adatoms (Loewdin partitioning of the adatom orbitals A out of the carbon space C,
+# exact for G on the carbons): for each spin the adatom becomes the energy-dependent
+# self-energy on the carbons it binds to,
+#     Sigma_A^s(z) = (H_CA - z S_CA) (z S_AA - H_AA^s)^-1 (H_AC - z S_AC).
+#   liechtenstein_sup  always folded: the reference G^s carries Sigma_A^s (the adatom's chemistry:
+#                      the anchor pz leaves the pi system and the midgap state forms) and the vertex
+#                      carries Sigma_A^up - Sigma_A^dn (its exchange field), to all orders. Removing the
+#                      adatom instead would give the wrong reference.
+#   rkky               G0 is the pristine host and has no adatom, so the adatom can only enter
+#                      through the vertex. downfold=True (default): vertex Delta_CC + Sigma_A^up -
+#                      Sigma_A^dn. For one adatom level eps_up/dn = eps +/- Delta/2 coupled by t to the
+#                      carbons, Sigma_s = |t|^2 / (z - eps_s) and Sigma_up - Sigma_dn = |t|^2 Delta /
+#                      ((z - eps)^2 - Delta^2/4) ~ |t|^2 Delta / (z - eps)^2: the (mean-field)
+#                      Schrieffer-Wolff s-d coupling of a local moment to the host,
+#                      so rkky is the textbook RKKY, second order in that coupling. downfold=False:
+#                      the adatom is removed and the vertex is Delta_CC only, the splitting the
+#                      adatom induced on the carbons of its single-defect file. The two agree when
+#                      the moment lives on the carbons (H on a GNR: the zero mode; heteroatoms have
+#                      nothing to fold) and differ when the adatom carries the moment itself
+#                      (single-level adatom on an SSH chain: downfold=False 7-25x too small,
+#                      downfold=True within 15 % of liechtenstein_sup; tests of 10 Dec 2026).
+# rkky_sup (second order around the spin-averaged superposition G_V) was REMOVED on 10 Dec
+# 2026: a defect with an unpaired electron (H adatom, B substitution) has its split in-gap
+# level filled (up) and empty (down); the spin average of that level lies at the file's own
+# Fermi level, half filled, so the expansion around G_V is resonant and J depends on where
+# the contour ends (H0-H1 n3: +567 meV at mu_f, +0.67 meV at the electrode E_F). Averaging the
+# two folded spin self-energies instead was tested too (10 Dec 2026): it removes the resonance
+# only when the unpaired electron lives on the folded orbital. Where the weak-field expansion
+# holds is shown by scaling the splitting at a fixed spin-averaged Hamiltonian,
+# Delta -> lambda Delta (builder delta_scale; run_exchange(method='lambda_scan')).
 # Superposition: H_s = H_0 + sum_d [V_d + s s_d Delta_d / 2], V_d = (H_up + H_dn)/2 - H_0 of
 #   defect d after aligning its single-defect file to the host on the end cells of its
 #   supercell; s = +1 (up) / -1 (down); s_d = -1 reverses defect d (AFM reference).
@@ -3068,11 +2789,23 @@ METHOD_ALIASES = {"lkag": "liechtenstein", "lkag_sup": "liechtenstein_sup"}
 
 # Kernel of calculate_exchange used for each method (same kernel, other reference)
 KERNEL = {"rkky": "rkky", "liechtenstein": "liechtenstein", "frozen": "liechtenstein",
-          "rkky_sup": "rkky", "liechtenstein_sup": "liechtenstein", "frozen_sup": "liechtenstein"}
+          "liechtenstein_sup": "liechtenstein", "frozen_sup": "liechtenstein"}
+
+RKKY_SUP_REMOVED = (
+    "rkky_sup was removed (10 Dec 2026): for a defect with an unpaired electron (H adatom, B "
+    "substitution) the spin-averaged reference has the defect level half filled at the file's own "
+    "Fermi level, so the second-order expansion around it is resonant and J depends on the contour "
+    "end (H0-H1 n3: +567 meV at mu_f, +0.67 meV at the electrode E_F). Averaging the folded spin self-energies, "
+    "(Sigma_up + Sigma_dn)/2, removes the resonance only when the unpaired electron sits on the folded "
+    "adatom orbital, not for H on a GNR (moment on the carbon zero mode) nor for heteroatoms (tests of "
+    "10 Dec 2026). Use liechtenstein_sup, and run_exchange(method='lambda_scan') (Delta -> lambda Delta) "
+    "to see where perturbation theory holds; rkky (pristine G0) is kept.")
 
 def canonical_method(method: str) -> str:
     """Lower-case method name with the aliases ('lkag', 'lkag_sup') resolved."""
     m = str(method).lower().strip()
+    if m == "rkky_sup":
+        raise ValueError(RKKY_SUP_REMOVED)
     return METHOD_ALIASES.get(m, m)
 
 # ===========================================================================
@@ -3453,12 +3186,6 @@ def _R0_blocks(H):
     S = Hl.tocsr(Hl.dim - 1).tocsr() if Hl.non_orthogonal else None
     return mats, S
 
-def _reindex(M, index, n):
-    """Sparse matrix M re-indexed by index (old -> new) into an n x n matrix."""
-    C = M.tocoo()
-    return sparse.coo_matrix((C.data, (index[C.row], index[C.col])),
-                             shape=(n, n)).tocsr()
-
 # ===========================================================================
 # Device
 # ===========================================================================
@@ -3493,10 +3220,10 @@ class _BuilderPlotMixin:
 
 @dataclass(eq=False)
 class Device(_PlotMixin):
-    """Everything calculate_exchange needs for one defect pair."""
+    """Everything calculate_exchange needs for one defect pair (built by DFTDevice)."""
     kind: str
     methods: Tuple[str, ...]
-    H: "sisl.Hamiltonian"                  # main reference (NM for rkky, SP otherwise)
+    H: "sisl.Hamiltonian"                  # spin-polarized reference
     HamL: "sisl.Hamiltonian"
     HamR: "sisl.Hamiltonian"
     semi_L: str
@@ -3509,15 +3236,10 @@ class Device(_PlotMixin):
     orbs: List[np.ndarray]
     distance: float                        # center-center (Angstrom)
     anchor_distance: float                 # anchor-anchor (Angstrom)
-    H_nm: Optional["sisl.Hamiltonian"] = None   # nonmagnetic reference if separate
     info: Dict = field(default_factory=dict)
-    nm_tol: float = 1e-3
     # Vertices per method: {method: (Deltas, orbs)}. Deltas/orbs above are the
     # set of the method the device was built for (used by the plots).
     vertex_sets: Dict = field(default_factory=dict)
-    # Extra calculate_exchange arguments of 'rkky' with downfolded adatoms
-    # (downfold, adatom_i/j, mapped_c_orbs_i/j); empty without downfolding.
-    downfold_kwargs: Dict = field(default_factory=dict)
     # Vertex projection applied by oj_exchange.project_vertices: {'vertex': name,
     # 'block_sets': the block vertices as built, method: [lp_vertex dicts of i, j]}
     vertex_data: Dict = field(default_factory=dict)
@@ -3537,14 +3259,10 @@ class Device(_PlotMixin):
 
     def reference(self, method: str):
         """Reference Hamiltonian for the propagators of `method`."""
-        method = self._check(method)
-        if KERNEL[method] == "liechtenstein":
-            if not self.H.spin.is_polarized:
-                raise ValueError("liechtenstein needs a spin-polarized reference")
-            return self.H
-        if self.H_nm is not None:
-            return self.H_nm
-        return nonmagnetic(self.H, self.nm_tol, f"{self.kind} reference")
+        self._check(method)
+        if not self.H.spin.is_polarized:
+            raise ValueError("liechtenstein needs a spin-polarized reference")
+        return self.H
 
     def exchange_kwargs(self, method: str, distance: str = "anchor") -> dict:
         """Device-dependent keyword arguments of calculate_exchange."""
@@ -3558,7 +3276,7 @@ class Device(_PlotMixin):
         # result folders (config.json) remain compatible.
         default = (np.array_equal(self.left_orbs, np.arange(nl))
                    and np.array_equal(self.right_orbs, np.arange(no - nr, no)))
-        extra = dict(self.downfold_kwargs) if method == "rkky" else {}
+        extra = {}
         lp = self.vertex_data.get(method)
         if lp is not None:                     # projection applied (oj_exchange.project_vertices)
             extra.update(regions=tuple(d["region"] for d in lp),
@@ -3566,7 +3284,6 @@ class Device(_PlotMixin):
             if self.vertex_data.get("vertex") == "lp":
                 extra["lp_fields"] = tuple((d["Xr"], d["Xc"], d["pos"]) for d in lp)
         return dict(
-            # calculate_exchange knows the kernels 'rkky' (one propagator) and 'liechtenstein'
             method=KERNEL[method], H_ref=H_ref,
             Delta_i=Deltas[0], orb_i=orbs[0],
             Delta_j=Deltas[1], orb_j=orbs[1],
@@ -3607,27 +3324,6 @@ def _distances(geometry, anchors, resolved):
     rj = xyz[anchors[1]] + resolved[1].center_offset
     return float(np.linalg.norm(rj - ri)), anchor
 
-def build_on_root(builder, method: str, comm=None) -> Device:
-    """Build on MPI rank 0 and broadcast; errors are re-raised on ALL ranks.
-
-    Avoids the deadlock where rank 0 fails while other ranks wait in bcast.
-    """
-    if comm is None or comm.Get_size() == 1:
-        return builder.build(method)
-    device, error = None, None
-    if comm.Get_rank() == 0:
-        try:
-            device = builder.build(method)
-        except Exception:
-            error = traceback.format_exc()
-    device, error = comm.bcast((device, error), root=0)
-    if error:
-        raise RuntimeError("Device build failed on rank 0:\n" + error)
-    return device
-
-# ===========================================================================
-# Pristine tiled host (RKKY)
-# ===========================================================================
 def _report_local_basis(basis, radii, labels=("i", "j"), n_atoms=None) -> None:
     """One line on the local set of a local basis: radius per defect and atom count."""
     name, R = parse_basis(basis)
@@ -3642,12 +3338,14 @@ def _report_local_basis(basis, radii, labels=("i", "j"), n_atoms=None) -> None:
           f"-> {rr} Ang{extra}")
 
 
-class PristineTiled(_BuilderPlotMixin):
-    """Pristine host tiled along the transport axis; vertices from single defects.
+class _TiledHost(_BuilderPlotMixin):
+    """Pristine host tiled along the transport axis, the base of the superposition builders
+    (Superposition, SuperpositionDyson): layout, host, electrodes, disjoint vertex regions and
+    the reports.
 
     H0        : pruned, energy-aligned pristine cell (prune_ham output);
                 unpolarized, or polarized with negligible splitting.
-    defects   : (spec_i, spec_j), Adatom/Heteroatom from defects.py.
+    defects   : (spec_i, spec_j), Adatom/Heteroatom specs.
     n_dist    : cells between the two anchors.
     basis     : basis used to prune H0 ('pz', 'pz1', 'pz+dz', 'pz+dpi', 'pz+dpi+dz2[R]',
                 'pz+dpi+sigma[R]', R in Ang or 'opt'). For a local basis H0 must carry the
@@ -3659,10 +3357,10 @@ class PristineTiled(_BuilderPlotMixin):
     N_buffer  : extra pristine cells between defect supports and electrodes.
     n_tile    : electrode cells; None -> smallest with nsc <= 3.
     region    : vertex region. 'disjoint' (default): every device atom is assigned to
-                one impurity (assign) and kept if its weight >= w_min (regions.py; no
-                distance cutoff); 'radius' / 'square' (radius = sphere
-                radius / xy half-side, Ang) / 'atom_mask'. Overlapping regions are
-                rejected for every mode ('all' was removed: it double counts).
+                one impurity (assign) and kept if its weight >= w_min (no distance cutoff);
+                'radius' / 'square' (radius = sphere radius / xy half-side, Ang) /
+                'atom_mask'. Overlapping regions are rejected for every mode ('all' was
+                removed: it double counts).
     assign    : 'dominant' (default; larger own single-defect weight) or 'nearest'
                 (closest impurity centre, Voronoi).
     weight    : 'delta' (||H_up - H_dn|| per atom, eV, default) or 'mulliken' (|m_a|, muB).
@@ -3671,32 +3369,27 @@ class PristineTiled(_BuilderPlotMixin):
     mulliken_column : spin column of read_charge('mulliken') in siesta.out.
                 The Mulliken moment captured by every region is always reported
                 (siesta.out next to the fdf, else the density matrix).
-    downfold  : LEGACY (PristineTiled itself): True -> vertex Delta + Sigma_A^up - Sigma_A^dn
-                on the carbons coupled to each adatom, with the bare G0. This 'dressed
-                vertex' is not a term of any expansion of the pair model (G0 has no
-                carbon-adatom coupling, so the second-order term has no adatom part) and
-                run_exchange('rkky') no longer uses it (8 Dec 2026). The single-defect
-                Hamiltonian is first shifted into the host energy frame, H -> H + delta*S,
-                with delta fitted on the carbons far from the defect (align_radius).
-                Superposition builders: see SuperpositionDyson.
     ends_tol  : spin splitting and |dH| (eV) allowed in the end cells of each
                 single-defect supercell and in the electrode regions of the device
                 (after the energy alignment); above it a warning is given.
     overlap_tol : the same for |dS|.
+    pristine_shift : band-alignment shift that prune_ham applied to H0 (its third output;
+                run_exchange passes it): the own Fermi level of each single-defect file in
+                the device frame is mu_f = shift_d - pristine_shift
+                (reference_chemical_potential).
     """
 
-    kind = "pristine_tiled"
-    methods = ("rkky",)
+    kind = "tiled_host"
+    methods = ()
 
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz", axis: int = 0,
                  N_imp: Optional[int] = None, N_buffer: int = 1,
                  n_tile: Optional[int] = None, tol: float = 0.25,
                  site_tol: float = 0.3, region: str = "disjoint", radius: float = 3.5,
                  atom_mask=None, nm_tol: float = 1e-3, verbose: bool = True,
-                 downfold: bool = False, align_radius: Optional[float] = None,
                  ends_tol: float = 5*1e-3, overlap_tol: float = 1e-3,
                  assign: Optional[str] = None, weight: str = "delta", w_min: float = 1e-3,
-                 mulliken_column: int = 2):
+                 mulliken_column: int = 2, pristine_shift: float = 0.0):
         if len(defects) != 2:
             raise ValueError("defects must contain two specs (i, j)")
         if int(n_dist) < 0:
@@ -3726,13 +3419,18 @@ class PristineTiled(_BuilderPlotMixin):
         self.weight, self.w_min = weight, float(w_min)
         self.mulliken_column = int(mulliken_column)
         self.nm_tol, self.verbose = nm_tol, verbose
-        self.downfold, self.align_radius = bool(downfold), align_radius
-        if self.downfold and type(self) is PristineTiled:
-            warnings.warn("PristineTiled(downfold=True) is the legacy 'dressed vertex' rkky "
-                          "(Sigma_A^up - Sigma_A^dn with the bare G0), not a term of the pair "
-                          "expansion; run_exchange('rkky') uses the strict bare RKKY (no adatom "
-                          "vertex) on the superposition system.", stacklevel=2)
+        self.downfold = False                 # SuperpositionDyson sets its own
         self.ends_tol, self.overlap_tol = ends_tol, overlap_tol
+        self.pristine_shift = float(pristine_shift)
+
+    def _fermi_info(self, data, shifts) -> dict:
+        """Own Fermi level data of the two single-defect files (reference_chemical_potential)."""
+        signs = self.spin_signs if getattr(self, "spin_signs", None) is not None else (1, 1)
+        return dict(kind="superposition", axis=self.axis, pristine_shift=self.pristine_shift,
+                    transiesta=None,
+                    files=[dict(label=d["r"].label, file=str(d["spec"].file), shift=float(sh),
+                                fermi_spin=_fsm_fermi_spin(d["spec"].file), spin_sign=int(sg))
+                           for d, sh, sg in zip(data, shifts, signs)])
 
     # -- layout ------------------------------------------------------------
     def _support_atoms(self, spec, geometry, anchor):
@@ -3819,90 +3517,6 @@ class PristineTiled(_BuilderPlotMixin):
             elec = trim_local(elec, (), self.lset)
         return elec, elec.copy()
 
-    # -- downfolding ---------------------------------------------------------
-    def _map_single(self, spec, H, host_anchor) -> dict:
-        """Single-defect file mapped onto the device and aligned to the host.
-
-        The adatom is removed (as in rkky). Returns the full and pruned
-        Hamiltonians, the atom map (pruned -> device atom), the central-cell
-        matrices, the energy shift (fitted on the far carbons) and its residual.
-        """
-
-        r = spec.resolve()
-        H_full = read_hamiltonian(spec.file)
-        # Pruned single-defect Hamiltonian without the adatom: mapping and alignment
-        dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H, host_anchor, self.tol,
-                                   lset=self.lset) if self.local_dz2 else None)
-        H_def, orig = prepare_spin_basis(H_full, basis=self.basis,
-                                            remove_atoms=tuple(spec.adatoms()), dz2_atoms=dz2)
-        g, gh = H_def.geometry, H.geometry
-        a_def = pruned_index(orig, r.anchor)
-        shift_xy = gh.xyz[host_anchor, :2] - g.xyz[a_def, :2]
-        tree = cKDTree(gh.xyz[:, :2])
-        amap = np.full(g.na, -1, dtype=int)
-        for a in range(g.na):
-            d, h = tree.query(g.xyz[a, :2] + shift_xy)
-            if d <= self.tol:
-                amap[a] = int(h)
-        amap[a_def] = int(host_anchor)
-
-        # Energy shift: on-site energies of far carbons must match the host
-        mats, S_def = _R0_blocks(H_def)
-        host_diag = _R0_blocks(H)[0][0].diagonal()
-        dist = np.linalg.norm(g.xyz - g.xyz[a_def], axis=1)
-        carbons = np.array([a for a in range(g.na) if amap[a] >= 0 and g.atoms.Z[a] == 6])
-        rad = np.median(dist[carbons]) if self.align_radius is None else self.align_radius
-        far = carbons[dist[carbons] >= rad]
-        if len(far) < 2:
-            raise ValueError(f"{spec.label}: too few carbons for the energy alignment")
-        o_def = np.concatenate([g.a2o(a, all=True) for a in far])
-        o_host = np.concatenate([gh.a2o(amap[a], all=True) for a in far])
-        if len(o_def) != len(o_host):
-            raise ValueError(f"{spec.label}: orbital basis differs from the host")
-        h_def = 0.5 * (mats[0].diagonal() + mats[1].diagonal())[o_def]
-        s_def = S_def.diagonal()[o_def] if S_def is not None else np.ones(len(o_def))
-        delta = host_diag[o_host] - h_def
-        shift = float(np.vdot(s_def, delta).real / np.vdot(s_def, s_def).real)
-        rms = float(np.sqrt(np.mean((delta - shift * s_def) ** 2)))
-        return dict(H_full=H_full, H_def=H_def, orig=orig, amap=amap, mats=mats, S_def=S_def,
-                    shift=shift, rms=rms, shift_xy=shift_xy, dz2_atoms=dz2)
-
-    def _downfold_data(self, spec, H, host_anchor, m=None):
-        """Aligned downfolding data of one adatom, and its carbons on the device.
-
-        Returns (adatom data of prepare_adatom_downfold, device orbitals of
-        the coupled carbons in the same order, energy shift, fit residual).
-        """
-
-        if spec.kind != "adatom":
-            raise ValueError(f"{spec.label}: downfold=True needs adatom defects")
-        m = self._map_single(spec, H, host_anchor) if m is None else m
-        H_full, orig, amap, shift, rms = m["H_full"], m["orig"], m["amap"], m["shift"], m["rms"]
-        if not H_full.spin.is_polarized:
-            raise ValueError(f"{spec.label}: single-defect file must be spin polarized")
-        gh = H.geometry
-
-        # Adatom blocks of the shifted single-defect Hamiltonian (any adatom species)
-        H_al = H_full.copy()
-        H_al.shift(shift)                                   # H -> H + shift * S
-        hdata = prepare_adatom_downfold(H_al, spec.indices, Z=spec.species, basis=self.basis,
-                                        dz2_atoms=m.get("dz2_atoms"))
-
-        # Coupled carbons: single-defect orbitals -> device orbitals (same order)
-        mapped = []
-        gf = H_full.geometry
-        for o in np.asarray(hdata["c_orbs"], dtype=int):
-            ia = int(gf.o2a(o))
-            name = gf.atoms[ia].orbitals[int(o - gf.firsto[ia])].name()
-            h = amap[pruned_index(orig, ia)]
-            if h < 0:
-                raise ValueError(f"{spec.label}: carbon coupled to the adatom is outside the device")
-            names = [orb.name() for orb in gh.atoms[h].orbitals]
-            if name not in names:
-                raise ValueError(f"{spec.label}: orbital {name} missing on device atom {h}")
-            mapped.append(int(gh.firsto[h] + names.index(name)))
-        return hdata, np.array(mapped, dtype=int), shift, rms
-
     # -- reports ---------------------------------------------------------------
     def _region_text(self) -> str:
         if self.region == "square":
@@ -3915,11 +3529,6 @@ class PristineTiled(_BuilderPlotMixin):
     def _centres(self, geom, anchors):
         return np.array([np.asarray(geom.xyz[a]) + r.center_offset
                          for a, r in zip(anchors, (s.resolve() for s in self.specs))])
-
-    def _own_moments(self, spec, n_atoms):
-        m, src = moments_or_none(spec.file, na=n_atoms, column=self.mulliken_column,
-                                    required=self.weight == "mulliken")
-        return np.asarray(m, dtype=float), src
 
     def _disjoint(self, geom, anchors, clouds, protected=None):
         """Disjoint regions on the device atoms from the own clouds of both defects.
@@ -3977,33 +3586,6 @@ class PristineTiled(_BuilderPlotMixin):
                   f"-> host site {site} -> device atom {a}")
         print(f"Distance:           {adist:.3f} Ang (anchors), {dist:.3f} Ang (centers)")
 
-    @staticmethod
-    def _report_downfold(labels, data) -> None:
-        """Aligned adatom blocks of PristineTiled(downfold=True)."""
-        _section("Adatom downfolding")
-        for k, (label, (hdata, mapped, shift, rms)) in enumerate(zip(labels, data)):
-            h_up = np.real(np.diag(hdata[0]["H_HH"])).mean()
-            h_dn = np.real(np.diag(hdata[1]["H_HH"])).mean()
-            print(f"Defect {'ij'[k]} ({label}):".ljust(20)
-                  + f"shift {shift:+.6f} eV, RMS residual {1000 * rms:.3f} meV")
-            sym = sisl.Atom(int(hdata.get("Z", 1))).symbol
-            print(f"{'':20s}{len(hdata['h_orbs'])} {sym} orbital(s), {len(mapped)} coupled carbon orbital(s), "
-                  f"adatom on-site (mean) up {h_up:+.3f} / down {h_dn:+.3f} eV")
-
-    # -- build ---------------------------------------------------------------
-    def _clouds(self, maps):
-        """Own clouds of the two single-defect files on the device (for regions/reports)."""
-        clouds = []
-        for spec, m in zip(self.specs, maps):
-            orig = np.asarray(m["orig"], dtype=int)
-            mom_all, src = self._own_moments(spec, m["H_full"].na)
-            removed = np.setdiff1d(np.arange(m["H_full"].na), orig)
-            clouds.append(dict(label=spec.label, dev=np.asarray(m["amap"], dtype=int),
-                               delta=atom_delta_weights(m["H_def"]), moment=mom_all[orig],
-                               moment_source=src, orig=orig, file_total=float(mom_all.sum()),
-                               extra_moment=float(mom_all[removed].sum()) if removed.size else 0.0))
-        return clouds
-
     def _region_report(self, geom, clouds, region_atoms, extra_in_region=None):
         """Mulliken moment of every own cloud inside every (device-atom) region.
 
@@ -4027,102 +3609,14 @@ class PristineTiled(_BuilderPlotMixin):
                 rep[name]["regions"][k] += c["extra_moment"]  # adatom in its own vertex
         return rep
 
-    def build(self, method: str = "rkky") -> Device:
-        method = canonical_method(method)
-        if method not in self.methods:
-            raise ValueError(f"PristineTiled supports {self.methods}; use SuperpositionDyson "
-                             "(rkky_sup, liechtenstein_sup) or DFTDevice (liechtenstein)")
-
-        lay = self.layout()
-        H, anchors = self._host(lay)
-        g = H.geometry
-        # Single-defect files on the device (alignment, supercell ends, clouds)
-        maps = [self._map_single(spec, H, a) for spec, a in zip(self.specs, anchors)]
-        data = None
-        protected = None
-        if self.downfold:
-            data = [self._downfold_data(spec, H, a, m)
-                    for spec, a, m in zip(self.specs, anchors, maps)]
-            protected = [np.unique(g.o2a(d[1])) for d in data]
-        clouds = self._clouds(maps)
-        if self.region == "disjoint":
-            kept, _, _ = self._disjoint(g, anchors, clouds, protected)
-            region_kw = []
-            for k, c in enumerate(clouds):
-                inv = {int(dv): a for a, dv in enumerate(c["dev"]) if dv >= 0}
-                mask = [int(c["orig"][inv[int(a)]]) for a in kept[k] if int(a) in inv]
-                if not mask:
-                    raise ValueError(f"{c['label']}: empty disjoint region; lower w_min")
-                region_kw.append(dict(region="atom_mask", atom_mask=mask))
-        else:
-            region_kw = [dict(region=self.region, radius=self.radius, atom_mask=self.atom_mask)] * 2
-        Deltas, orbs = [], []
-        for spec, host_anchor, kw in zip(self.specs, anchors, region_kw):
-            D, orb, _ = extract_single_Delta(
-                H_host=H, H_polarized_file=str(spec.file), host_anchor=host_anchor,
-                basis=self.basis, tol=self.tol, **kw, **spec.delta_kwargs("rkky"))
-            Deltas.append(sparse.csr_matrix(D))
-            orbs.append(np.asarray(orb, dtype=int))
-        # No method may use overlapping vertices (static part + downfolded carbons)
-        eff = [np.union1d(o, d[1]) if data else o for o, d in zip(orbs, data or [None, None])]
-        check_disjoint(eff[0], eff[1], "rkky vertex")
-        if data:
-            for k in range(2):
-                check_protected(np.unique(g.o2a(eff[k])), protected[k], self.specs[k].label,
-                                   other_atoms=np.unique(g.o2a(eff[1 - k])))
-        region_atoms = [np.unique(g.o2a(o)) for o in eff]
-        moment_report = self._region_report(g, clouds, region_atoms)
-        HamL, HamR = self._electrodes()
-        resolved = tuple(s.resolve() for s in self.specs)
-        dist, adist = _distances(H.geometry, anchors, resolved)
-        nl = HamL.no
-        info = dict(layout=tuple(lay.values()), n_dist=self.n_dist, downfold=self.downfold,
-                    built_method=method, region_text=self._region_text(), basis=self.basis)
-        # Supercell-end check of the single-defect files
-        host_mats, S_host = _R0_blocks(H)
-        cell_length = float(np.linalg.norm(self.H0.cell[self.axis]))
-        elec_atoms = self._electrode_atoms(lay)
-        ends = [_supercell_ends(m["H_def"].geometry, m["mats"], m["S_def"], m["shift"], m["amap"],
-                                m["shift_xy"], host_mats, S_host, H.geometry, self.axis, cell_length,
-                                electrode_atoms=elec_atoms)
-                for m in maps]
-        info["ends_max_splitting_meV"] = tuple(
-            (round(1000 * e["left"]["spin"], 3), round(1000 * e["right"]["spin"], 3)) for e in ends)
-        downfold_kwargs = {}
-        info["region_moments_muB"] = moment_report
-        if self.downfold:
-            downfold_kwargs = dict(downfold=True,
-                                   adatom_i=data[0][0], adatom_j=data[1][0],
-                                   mapped_c_orbs_i=data[0][1], mapped_c_orbs_j=data[1][1])
-            info["downfold_energy_shifts_eV"] = tuple(round(d[2], 6) for d in data)
-            info["downfold_align_rms_meV"] = tuple(round(1000 * d[3], 3) for d in data)
-        dev = Device(self.kind, self.methods, H, HamL, HamR, *_semi(self.axis),
-                     np.arange(nl), np.arange(H.no - nl, H.no), resolved,
-                     tuple(anchors), Deltas, orbs, dist, adist,
-                     info=info, nm_tol=self.nm_tol, downfold_kwargs=downfold_kwargs)
-        tails = _vertex_tails({"rkky": (Deltas, orbs)}, dev.left_orbs, dev.right_orbs)
-        entries = [(s_.label, e) for s_, e in zip(self.specs, ends)]
-        if not self.verbose:          # warnings also without the report
-            _report_defect_electrodes(entries, tails, self.ends_tol, self.overlap_tol, verbose=False)
-        if self.verbose:
-            _banner("PristineTiled", method)
-            self._report_host(lay, H, anchors, dist, adist, dev.left_orbs, dev.right_orbs)
-            _report_defect_electrodes(entries, tails, self.ends_tol, self.overlap_tol)
-            _report_vertices(self._region_text(), {"rkky": (Deltas, orbs)})
-            print("Mulliken moment per region:\n" + format_moment_report(moment_report))
-            if self.downfold:
-                self._report_downfold([s.label for s in self.specs], data)
-            _close()
-        self.built = dev
-        return dev
-
 # ===========================================================================
 # Superposition of single-defect perturbations
 # ===========================================================================
-class Superposition(PristineTiled):
-    """Pristine host + scalar and spin perturbations of two single defects.
+class Superposition(_TiledHost):
+    """Base of SuperpositionDyson (build with that class): pristine host + scalar and spin
+    perturbations of two single defects, aligned to the host.
 
-    Additional parameters (see PristineTiled for the others)
+    Additional parameters (see _TiledHost for the others)
     ----------------------------------------------------------
     embed_radius : Angstrom around each anchor where V and Delta are embedded;
                    None -> the whole single-defect supercell.
@@ -4140,9 +3634,12 @@ class Superposition(PristineTiled):
     delta_scale  : multiplies every Delta (device and vertices); 1e-3 gives
                    the weak-coupling limit (LKAG -> RKKY check).
     region, radius, atom_mask, assign, weight, w_min : vertex region (see
-                   PristineTiled; 'disjoint' by default). Regions must lie inside the
+                   _TiledHost; 'disjoint' by default). Regions must lie inside the
                    embedding and may not overlap.
-    vertices     : vertices of 'rkky', 'rkky_sup', 'liechtenstein_sup', 'frozen_sup'
+    vertex_projection : 'lp' (default), 'block' or 'atomic': projection of each region's field,
+                   applied at the end of build() (oj_exchange.project_vertices; run_exchange
+                   passes its own vertex_projection); None keeps the built 'block' vertices
+    vertex_field : vertices of 'rkky', 'liechtenstein_sup', 'frozen_sup'
                    (oj_exchange.VERTEX_MODELS prints the same text in every run):
                    'region' (default) TOTAL splitting s_i Delta_i + s_j Delta_j of the
                             superposed device inside each (disjoint) region: everything
@@ -4165,36 +3662,30 @@ class Superposition(PristineTiled):
                    this reference ('region': [s_i Delta_i + s_j Delta_j] in each region,
                    'own': s_k Delta_k); with 'AFM' the kernel is -J, so the prefactor
                    sign must be flipped (run_exchange does it), as for the AFM
-                   two-defect DFT device. rkky_sup with 'own' vertices does not depend
-                   on the reference; rkky_sup with 'region' vertices only through the
-                   partner tails in the vertices; liechtenstein_sup through G_up, G_dn
-                   and the vertices. 'auto' (adatoms only): FM for anchors on the same
+                   two-defect DFT device. liechtenstein_sup depends on it through
+                   G_up, G_dn and the vertices. 'auto' (adatoms only): FM for anchors on the same
                    sublattice of the host, AFM for opposite sublattices (Lieb's rule for
                    the ground state of sp3 defects in graphene and GNRs).
     ends_tol, overlap_tol : warning thresholds of the supercell-end and
-                   electrode-region checks (see PristineTiled).
-                   NOTE: this explicit builder solves with calculate_exchange,
-                   which refuses overlapping Liechtenstein regions; overlapping
-                   'own' vertices need SuperpositionDyson.
-
-    Methods 'rkky_sup' and 'liechtenstein_sup'.
+                   electrode-region checks (see _TiledHost).
     """
 
     kind = "superposition"
-    methods = ("rkky_sup", "liechtenstein_sup")
+    methods = ("liechtenstein_sup",)
 
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
                  embed_radius: Optional[float] = None, align="ends",
                  align_radius: Optional[float] = None, delta_scale: float = 1.0,
-                 align_warn: float = 0.01, vertices: str = "region",
-                 reference: str = "FM", **kwargs):
+                 align_warn: float = 0.01, vertex_field: str = "region",
+                 vertex_projection: Optional[str] = "lp", reference: str = "FM", **kwargs):
         super().__init__(H0, defects, n_dist, basis=basis, **kwargs)
         self.embed_radius = embed_radius
         self.align, self.align_radius = align, align_radius
         self.delta_scale, self.align_warn = float(delta_scale), align_warn
-        if vertices not in ("own", "region"):
-            raise ValueError("vertices must be 'own' or 'region'")
-        self.vertices = vertices
+        if vertex_field not in ("own", "region"):
+            raise ValueError("vertex_field must be 'own' or 'region'")
+        self.vertex_field = vertex_field
+        self.vertex_projection = None if vertex_projection is None else check_vertex(vertex_projection)
         self.spin_signs = reference_signs(reference)
         self.reference = str(reference).upper()
         self.reference_rule = None
@@ -4485,339 +3976,21 @@ class Superposition(PristineTiled):
                                   self.ends_tol, self.overlap_tol)
 
     # -- build ---------------------------------------------------------------
-    def build(self, method: str = "liechtenstein_sup") -> Device:
-        method = canonical_method(method)
-        if method not in self.methods:
-            raise ValueError(f"Superposition supports {self.methods}")
-        lay = self.layout()
-        Hhost, host_anchors = self._host(lay)
-        hg = Hhost.geometry
-        self._resolve_reference(hg, host_anchors)
-        data = [self._prepare(s, hg, a) for s, a in zip(self.specs, host_anchors)]
-        moment_report = self._finalize_vertices(data, hg, host_anchors)
-
-        # Device atom order: host atoms, each adatom right after its host atom
-        inserts: Dict[int, List[Tuple[int, int]]] = {}
-        for k, d in enumerate(data):
-            for a in d["adatoms"]:
-                bonded = d["amap"][d["anchor"]]
-                inserts.setdefault(int(bonded), []).append((k, a))
-        atoms, xyz, host_a2dev = [], [], np.empty(hg.na, dtype=int)
-        ad_a2dev: Dict[Tuple[int, int], int] = {}
-        for ia in range(hg.na):
-            host_a2dev[ia] = len(atoms)
-            atoms.append(hg.atoms[ia]); xyz.append(hg.xyz[ia])
-            for k, a in inserts.get(ia, []):
-                ad_a2dev[(k, a)] = len(atoms)
-                atoms.append(data[k]["H"].geometry.atoms[a]); xyz.append(data[k]["ad_xyz"][a])
-        lattice = sisl.Lattice(hg.cell, nsc=[1, 1, 1])
-        geom = sisl.Geometry(np.array(xyz), atoms=atoms, lattice=lattice)
-        n = geom.no
-
-        # Host matrices in device orbital indexing
-        host_o2dev = np.concatenate([geom.firsto[host_a2dev[ia]] + np.arange(hg.atoms[ia].no)
-                                     for ia in range(hg.na)])
-        host_mats, S_host = _R0_blocks(Hhost)
-        H0_dev = _reindex(host_mats[0], host_o2dev, n)
-        S0_dev = None if S_host is None else _reindex(S_host, host_o2dev, n)
-        avg_sum = sparse.csr_matrix((n, n))
-        diff_sum = sparse.csr_matrix((n, n))
-        dS_sum = sparse.csr_matrix((n, n))
-        touched_all = np.zeros(n, dtype=int)
-        Deltas, orbs, shifts, rmss, anchors = [], [], [], [], []
-        Deltas_own = []
-
-        for k, d in enumerate(data):
-            Hd, gd = d["H"], d["H"].geometry
-            H_mats, S_def = _R0_blocks(Hd)
-            if (S_def is None) != (S0_dev is None):
-                raise ValueError(f"{d['spec'].label}: host and defect overlap conventions differ")
-            # Defect orbital -> device orbital (-1: not in the device)
-            def_o2dev = np.full(Hd.no, -1, dtype=int)
-            emb_orb = np.zeros(Hd.no, dtype=bool)
-            for a in range(gd.na):
-                if a in d["adatoms"]:
-                    dev_atom = ad_a2dev[(k, a)]
-                elif d["amap"][a] >= 0:
-                    dev_atom = host_a2dev[d["amap"][a]]
-                else:
-                    continue
-                o = gd.a2o(a, all=True)
-                def_o2dev[o] = geom.firsto[dev_atom] + np.arange(len(o))
-                emb_orb[o] = a in d["embed"]
-            shift, rms = self._align_shift(d, H0_dev, host_o2dev, def_o2dev, H_mats, S_def)
-            d["max_delta"] = self.delta_scale * _max_abs(H_mats[0] - H_mats[1])
-            d["ends"] = self._ends_of(d, H_mats, S_def, shift, host_mats, S_host, hg)
-            S_eff = S_def if S_def is not None else sparse.identity(Hd.no, format="csr")
-            sk = self.spin_signs[k]                 # reference: -1 reverses this defect
-            H_up = H_mats[0] + shift * S_eff
-            H_dn = H_mats[1] + shift * S_eff
-            if sk < 0:
-                H_up, H_dn = H_dn, H_up
-
-            def embed(M):
-                """Defect matrix entries inside the embedding, in device indices."""
-                C = M.tocoo()
-                keep = ((def_o2dev[C.row] >= 0) & (def_o2dev[C.col] >= 0)
-                        & (emb_orb[C.row] | emb_orb[C.col]))
-                return sparse.coo_matrix((C.data[keep], (def_o2dev[C.row[keep]],
-                                                         def_o2dev[C.col[keep]])),
-                                         shape=(n, n)).tocsr()
-
-            dev_emb = np.zeros(n, dtype=bool)
-            dev_emb[def_o2dev[emb_orb & (def_o2dev >= 0)]] = True
-            dev_img = np.zeros(n, dtype=bool)
-            dev_img[def_o2dev[def_o2dev >= 0]] = True
-
-            def host_part(M):
-                """Host entries replaced by the defect (same positions)."""
-                C = M.tocoo()
-                keep = dev_img[C.row] & dev_img[C.col] & (dev_emb[C.row] | dev_emb[C.col])
-                return sparse.coo_matrix((C.data[keep], (C.row[keep], C.col[keep])),
-                                         shape=(n, n)).tocsr()
-
-            up, dn = embed(H_up), embed(H_dn)
-            avg_sum = avg_sum + 0.5 * (up + dn) - host_part(H0_dev)
-            diff_sum = diff_sum + (up - dn)
-            if S0_dev is not None:
-                dS_sum = dS_sum + embed(S_def) - host_part(S0_dev)
-            touched_all += dev_emb
-
-            # Vertex orbitals of this defect, device indices
-            vorb = np.concatenate([gd.a2o(a, all=True) for a in sorted(d["vertex"])])
-            orbs.append(def_o2dev[vorb].astype(int))
-            # 'own' vertex: the splitting of this single-defect calculation
-            D_own = (H_mats[0] - H_mats[1]).tocsr()[vorb][:, vorb].tocsr()
-            D_own.eliminate_zeros()
-            Deltas_own.append((sk * self.delta_scale) * D_own)   # signed (reference frame)
-            shifts.append(shift); rmss.append(rms)
-            anchors.append(int(host_a2dev[host_anchors[k]]))
-
-        overlap = int(np.sum(touched_all > 1))
-        if overlap:
-            warnings.warn(f"Embedding regions overlap on {overlap} orbitals; the "
-                          "perturbations are added there (superposition approximation)")
-        check_disjoint(orbs[0], orbs[1], "superposition vertex")
-
-        # Electrodes and interfaces (host cells, device indexing)
-        HamL, HamR = self._electrodes()
-        na0, nt = self.H0.na, self.n_tile
-        left_atoms = np.arange(nt * na0)
-        right_atoms = np.arange((lay["N"] - nt) * na0, lay["N"] * na0)
-        to_orbs = lambda at: np.concatenate([geom.firsto[host_a2dev[a]] + np.arange(hg.atoms[a].no)
-                                             for a in at])
-        left_orbs, right_orbs = to_orbs(left_atoms), to_orbs(right_atoms)
-        if np.any(touched_all[np.union1d(left_orbs, right_orbs)]):
-            raise ValueError("Embedded perturbation reaches the electrode cells; "
-                             "increase N_buffer/N_imp or set embed_radius")
-
-        Hs = 0.5 * self.delta_scale * diff_sum
-        # vertices='region': TOTAL spin splitting of the superposed device inside each
-        # vertex region (includes the tail of the other defect), like Delta of a
-        # two-defect DFT device. vertices='own': OWN splitting of each single-defect
-        # calculation (Deltas_own), kept for testing.
-        D_total = (self.delta_scale * diff_sum).tocsr()
-        for o in orbs:
-            D_loc = D_total[o][:, o].tocsr()
-            D_loc.eliminate_zeros()
-            Deltas.append(D_loc)
-        H_nm_mat = (H0_dev + avg_sum).tocsr()
-        S_dev = None if S0_dev is None else (S0_dev + dS_sum).tocsr()
-        H_sp = sisl.Hamiltonian.fromsp(geom, [(H_nm_mat + Hs).tocsr(), (H_nm_mat - Hs).tocsr()],
-                                       S=S_dev)
-        H_nm = sisl.Hamiltonian.fromsp(geom, H_nm_mat, S=S_dev)
-
-        resolved = tuple(d["r"] for d in data)
-        dist, adist = _distances(geom, anchors, resolved)
-        # Deltas: total splitting in each region; Deltas_own: own single-defect splitting
-        chosen = (Deltas_own if self.vertices == "own" else Deltas, orbs)
-        vertex_sets = {"rkky_sup": chosen, "liechtenstein_sup": chosen}
-        dev = Device(self.kind, self.methods, H_sp, HamL, HamR, *_semi(self.axis),
-                     left_orbs, right_orbs, resolved, tuple(anchors),
-                     *vertex_sets[method], dist, adist, H_nm=H_nm,
-                     info=dict(layout=tuple(lay.values()), n_dist=self.n_dist,
-                               energy_shifts_eV=tuple(round(s, 6) for s in shifts),
-                               align_rms_meV=tuple(round(1000 * r, 3) for r in rmss),
-                               embedding_overlap_orbitals=overlap,
-                               delta_scale=self.delta_scale,
-                               vertices=self.vertices, reference=self.reference_used,
-                               reference_rule=self.reference_rule, spin_signs=self.spin_signs,
-                               region_moments_muB=moment_report, built_method=method,
-                               region_text=self._region_text(), basis=self.basis),
-                     nm_tol=self.nm_tol, vertex_sets=vertex_sets)
-        tails = _vertex_tails({m: vertex_sets[m] for m in self.methods}, left_orbs, right_orbs)
-        if not self.verbose:          # warnings also without the report
-            _report_defect_electrodes([(d["r"].label, d["ends"]) for d in data], tails,
-                                      self.ends_tol, self.overlap_tol, verbose=False)
-        if self.verbose:
-            _banner("Superposition", method)
-            self._report_host(lay, H_sp, anchors, dist, adist, left_orbs, right_orbs)
-            self._report_superposition(
-                data, shifts, rmss, [d["max_delta"] for d in data], overlap,
-                "inserted (explicit adatoms)", tails=tails)
-            _report_vertices(self._region_text() + f"; vertices='{self.vertices}' (both methods)",
-                             {method: vertex_sets[method]})
-            print("Mulliken moment per region:\n" + format_moment_report(moment_report))
-            _close()
-        self.built = dev
-        return dev
-
 # ===========================================================================
 # Single-defect vertices mapped onto a device
 # ===========================================================================
-def map_single_defect_vertex(spec, H_device, device_anchor: int, basis: str = "pz",
-                             region: str = "disjoint", radius: float = 7.5, atom_mask=None,
-                             tol: float = 0.25, partner_atoms=(), exclude_orbs=(),
-                             verbose: bool = True, device_atoms=None, w_min: float = 0.0):
-    """OWN Delta = H_up - H_down of one single-defect SP calculation, on a device.
-
-    The single-defect Hamiltonian is pruned to `basis` keeping the adatom
-    orbitals (spec.adatoms()), translated so that its anchor sits on
-    `device_anchor`, and matched atom by atom and orbital by orbital:
-    heavy atoms by in-plane position, adatoms by 3D position onto the explicit
-    adatom of the device (no downfolding).
-
-    region       : 'disjoint' (the atoms of the single-defect file that land on
-                   `device_atoms`, the disjoint region of this defect on the device, and
-                   whose ||Delta|| >= w_min), 'radius' (sphere around the anchor), 'square'
-                   (xy square centred on anchor, radius = half-side), or 'atom_mask'
-                   (atom indices of the FULL single-defect file).
-    partner_atoms: device atoms of the OTHER defect; a species mismatch is
-                   allowed only there (e.g. B of the partner on a carbon of
-                   this file).
-    exclude_orbs : device orbitals removed from the vertex (electrode
-                   interfaces); the discarded |Delta| is reported.
-
-    Returns Delta (compact csr), orb (device orbital indices), info (dict).
-    """
-
-    r = spec.resolve()
-    H_full = read_hamiltonian(spec.file)
-    if not H_full.spin.is_polarized:
-        raise ValueError(f"{spec.label}: single-defect file must be spin polarized")
-    dz2 = (dz2_atoms_from_host(H_full.geometry, r.anchor, H_device, device_anchor, tol,
-                               lset=local_set(basis)) if is_local_basis(basis) else None)
-    H_def, orig = prepare_spin_basis(H_full, basis=basis, keep_orbitals=spec.adatoms(),
-                                        dz2_atoms=dz2)
-    g = H_def.geometry
-    anchor = pruned_index(orig, r.anchor)
-    dist = np.linalg.norm(g.xyz - g.xyz[anchor], axis=1)
-    region = check_region(region)
-    if region == "disjoint":
-        if device_atoms is None:
-            raise ValueError("region='disjoint' needs device_atoms (the region on the device)")
-        wanted = np.arange(g.na)          # filtered after the mapping
-    elif region == "radius":
-        wanted = np.flatnonzero(dist <= radius)
-    elif region == "square":
-        wanted = _square_region_atoms(g.xyz, anchor, radius)
-    elif region == "atom_mask":
-        wanted = np.array(sorted(pruned_index(orig, a) for a in np.atleast_1d(atom_mask)))
-    gd = H_device.geometry
-    shift = np.asarray(gd.xyz[device_anchor]) - np.asarray(g.xyz[anchor])
-    Zd = np.asarray(gd.atoms.Z)
-    heavy_dev = np.flatnonzero(np.isin(Zd, (5, 6, 7, 8, 9)))
-    light_dev = np.flatnonzero(~np.isin(Zd, (5, 6, 7, 8, 9)))
-    tree_h = cKDTree(gd.xyz[heavy_dev, :2])
-    tree_l = cKDTree(gd.xyz[light_dev]) if len(light_dev) else None
-    tree_all = cKDTree(gd.xyz)
-    partner = set(int(a) for a in partner_atoms)
-    ad_set = {pruned_index(orig, ia) for ia in spec.adatoms()}
-
-    amap, unmapped, used = {}, [], {}
-    for a in wanted:
-        a = int(a)
-        za = int(g.atoms.Z[a])
-        if a == anchor:
-            h = int(device_anchor)
-        elif a in ad_set:
-            # adatoms (any species, also heavy ones such as F or O sitting on top of
-            # a carbon) are matched in 3D, never by their in-plane position
-            d, k = tree_all.query(g.xyz[a] + shift)
-            if d > tol:
-                unmapped.append(a); continue
-            h = int(k)
-        elif za in (5, 6, 7, 8, 9):
-            d, k = tree_h.query(g.xyz[a, :2] + shift[:2])
-            if d > tol:
-                unmapped.append(a); continue
-            h = int(heavy_dev[k])
-        else:
-            if tree_l is None:
-                unmapped.append(a); continue
-            d, k = tree_l.query(g.xyz[a] + shift)
-            if d > tol:
-                unmapped.append(a); continue
-            h = int(light_dev[k])
-        if h in used:
-            raise ValueError(f"{spec.label}: device atom {h} matched by atoms "
-                             f"{used[h]} and {a}; lower tol")
-        if Zd[h] != za and h not in partner:
-            raise ValueError(f"{spec.label}: species mismatch, single-defect atom {a} "
-                             f"(Z={za}) on device atom {h} (Z={Zd[h]})")
-        dn = [o.name() for o in g.atoms[a].orbitals]
-        hn = [o.name() for o in gd.atoms[h].orbitals]
-        if dn != hn:
-            raise ValueError(f"{spec.label}: orbital mismatch at single-defect atom {a} / "
-                             f"device atom {h}: {dn} vs {hn}")
-        amap[a] = h
-        used[h] = a
-    adatoms = {pruned_index(orig, ia) for ia in spec.adatoms()}
-    missing_ad = sorted(adatoms - set(amap))
-    if missing_ad:
-        raise ValueError(f"{spec.label}: adatom {missing_ad} has no partner in the device "
-                         f"within {tol} Å (relaxation differences? increase tol)")
-    if unmapped and region != "disjoint":
-        raise ValueError(f"{spec.label}: {len(unmapped)} vertex atoms are outside the "
-                         f"device or not matched within {tol} Å: {unmapped[:10]}...")
-    if region == "disjoint":
-        allowed = set(int(a) for a in np.asarray(device_atoms, dtype=int))
-        w = atom_delta_weights(H_def)
-        amap = {a: h for a, h in amap.items()
-                if h in allowed and (w[a] >= w_min or a in adatoms)}
-        missing_ad = sorted(adatoms - set(amap))
-        if missing_ad:
-            raise ValueError(f"{spec.label}: the adatom is outside its disjoint region")
-
-    mats, _ = _R0_blocks(H_def)
-    D = (mats[0] - mats[1]).tocsr()
-    atoms = sorted(amap)
-    d_orb = np.concatenate([g.a2o(a, all=True) for a in atoms])
-    v_orb = np.concatenate([gd.a2o(amap[a], all=True) for a in atoms])
-    excl = np.isin(v_orb, np.asarray(exclude_orbs, dtype=int))
-    D_full = D[d_orb][:, d_orb]
-    dropped_max = 0.0
-    if np.any(excl):
-        Dx = D_full.tocsr()
-        dropped = Dx[np.flatnonzero(excl)]
-        dropped_max = float(np.max(np.abs(dropped.data))) if dropped.nnz else 0.0
-    keep = ~excl
-    D_loc = D_full.tocsr()[np.flatnonzero(keep)][:, np.flatnonzero(keep)].tocsr()
-    D_loc.eliminate_zeros()
-    orb = v_orb[keep].astype(int)
-
-    # Fraction of the single-defect splitting captured by the vertex
-    norm_all = sparse.linalg.norm(D) if D.nnz else 1.0
-    captured = float(sparse.linalg.norm(D_loc) / norm_all) if norm_all else 1.0
-    info = dict(label=spec.label, region=region, n_atoms=len(atoms),
-                n_unmapped=len(unmapped), n_interface_orbitals_dropped=int(excl.sum()),
-                max_dropped_meV=1000 * dropped_max, captured_fraction=captured)
-    if verbose:
-        print(f"{spec.label}: single-defect vertex, region '{region}': {len(atoms)} atoms, "
-              f"{len(orb)} orbitals, ||Delta|| captured {100 * captured:.2f}%"
-              + (f", {len(unmapped)} atoms outside the device" if unmapped else "")
-              + (f", {int(excl.sum())} interface orbitals dropped "
-                 f"(max |Delta| {1000 * dropped_max:.3f} meV)" if excl.any() else ""),
-              flush=True)
-    if dropped_max > 1.0e-3:
-        warnings.warn(f"{spec.label}: |Delta| up to {1000 * dropped_max:.2f} meV on the "
-                      "electrode interfaces was dropped; the device is too short for "
-                      "this single-defect vertex")
-    return D_loc, orb, info
-
 # ===========================================================================
 # Two-defect DFT device
 # ===========================================================================
+def _project_built(obj, builder_name: str, vertex_projection: Optional[str]):
+    """Vertex projection at the end of a build (oj_exchange.project_vertices); None keeps the
+    'block' vertices of the build."""
+    if vertex_projection is None:
+        return obj
+    from oj_exchange import project_vertices        # lazy: oj_exchange imports this module
+    return project_vertices(obj, builder_name, vertex_projection)
+
+
 class DFTDevice(_BuilderPlotMixin):
     """Two-defect DFT device (spin-polarized FM or AFM file), pruned and aligned to the
     pristine electrodes. Used by 'liechtenstein' (LKAG) and 'frozen' (frozen-potential
@@ -4837,9 +4010,20 @@ class DFTDevice(_BuilderPlotMixin):
     weight, w_min  : weight of region='disjoint': 'delta' (||Delta_aa||_F of the on-site
                      block of H_up - H_dn per atom, eV) or 'mulliken' (|m_a|, muB).
     assign         : only 'nearest' (the own clouds are unknown in a two-defect device).
+    vertex_projection : 'lp' (default), 'block' or 'atomic': projection of each region's field,
+                     applied at the end of build() (oj_exchange.project_vertices; run_exchange
+                     passes its own vertex_projection); None keeps the built 'block' vertices.
     ends_tol, overlap_tol : warnings when, in the electrode regions of the device after
                      the alignment, the spin splitting or |dH| exceeds ends_tol (eV) or
                      |dS| exceeds overlap_tol.
+    pristine_shift : band-alignment shift that prune_ham applied to H0 (its third output;
+                     run_exchange passes it). With the alignment shift of the device file it
+                     gives the file's own Fermi level in the device frame,
+                     mu_f = shift - pristine_shift (reference_chemical_potential).
+    transiesta     : None (default) detects a TranSiesta run from the fdf (SolutionMethod
+                     transiesta); True / False force it. A TranSiesta file must be at 0 V
+                     (|TS.Voltage| <= ts_voltage_tol eV); its contour ends at its own chemical
+                     potential (the electrode Fermi level), mu_f is then an alignment check.
     """
 
     kind = "dft"
@@ -4853,7 +4037,10 @@ class DFTDevice(_BuilderPlotMixin):
                  nm_tol: float = 1e-3, verbose: bool = True, ends_tol: float = 1e-3,
                  overlap_tol: float = 1e-4, assign: Optional[str] = None,
                  weight: str = "delta", w_min: float = 1e-3,
-                 mulliken_column: int = 2, adatom_group_cutoff: Optional[float] = None):
+                 mulliken_column: int = 2, adatom_group_cutoff: Optional[float] = None,
+                 pristine_shift: float = 0.0, transiesta: Optional[bool] = None,
+                 ts_voltage_tol: float = 1e-6, vertex_projection: Optional[str] = "lp"):
+        self.vertex_projection = None if vertex_projection is None else check_vertex(vertex_projection)
         if assign not in (None, "nearest"):
             raise ValueError("DFTDevice only supports assign='nearest' (Voronoi): the own "
                              "clouds of the two defects are not known in a two-defect device")
@@ -4893,6 +4080,16 @@ class DFTDevice(_BuilderPlotMixin):
         self.nm_tol, self.verbose = nm_tol, verbose
         self.ends_tol, self.overlap_tol = ends_tol, overlap_tol
         self.methods = ("liechtenstein", "frozen")
+        self.pristine_shift = float(pristine_shift)
+        ts = transiesta_info(self.file)
+        if transiesta is not None:
+            ts["transiesta"] = bool(transiesta)
+            if ts["transiesta"] and ts["voltage_eV"] is None:
+                ts["voltage_eV"] = 0.0
+        if ts["transiesta"] and abs(float(ts["voltage_eV"] or 0.0)) > ts_voltage_tol:
+            raise ValueError(f"{self.file}: TranSiesta run at {ts['voltage_eV']:g} eV bias; the "
+                             "equilibrium LKAG contour needs a 0 V calculation")
+        self.ts_info = ts
 
     # -- helpers ----------------------------------------------------------------
     def _load(self, keep, HamL):
@@ -4960,8 +4157,14 @@ class DFTDevice(_BuilderPlotMixin):
                      np.asarray(info["right_orbs"], dtype=int),
                      resolved, tuple(anchors), [], [], dist, adist,
                      info=dict(energy_shift_eV=round(float(shift), 6),
-                               original_atoms=orig, basis=self.basis),
-                     nm_tol=self.nm_tol)
+                               original_atoms=orig, basis=self.basis))
+        # own Fermi level of the device file (reference_chemical_potential)
+        dev.info["fermi"] = dict(
+            kind="device", axis=self.axis, pristine_shift=self.pristine_shift,
+            transiesta=dict(self.ts_info),
+            files=[dict(label="device", file=str(self.file), shift=float(shift),
+                        fermi_spin=_fsm_fermi_spin(self.file), spin_sign=1)])
+        dev.info["transiesta"] = bool(self.ts_info["transiesta"])
 
         # Vertices: Delta = H_up - H_dn of the device in two disjoint regions
         g_sp = H_sp.geometry
@@ -5033,7 +4236,7 @@ class DFTDevice(_BuilderPlotMixin):
         if self.verbose:
             _close()
         self.built = dev
-        return dev
+        return _project_built(dev, "DFTDevice", self.vertex_projection)
 
     def _report_device(self, H_sp, info, anchors, dist, adist, dev) -> None:
         """Pristine electrodes, the DFT device, its energy alignment, defect placement."""
@@ -5044,6 +4247,10 @@ class DFTDevice(_BuilderPlotMixin):
 
         _section("DFT device")
         print(f"{'Device file:':20s}{self.file}")
+        if self.ts_info["transiesta"]:
+            print(f"{'':20s}*** TranSiesta file (0 V, {self.ts_info.get('fdf') or 'forced'}): the "
+                  "contour ends at its chemical potential (electrode E_F); the alignment shift "
+                  "below must be ~ pristine_shift ***")
         print(f"{'':20s}{H_sp.na} atoms, {H_sp.no} orbitals (basis {self.basis}), spin polarized")
         ef = FSM_LOG.get(str(self.file))
         if ef is not None:
@@ -5059,6 +4266,9 @@ class DFTDevice(_BuilderPlotMixin):
         print(f"{'Device:':20s}delta {info['dev_eshift']:+.6f} eV (left {info['shift_left']:+.6f}, "
               f"right {info['shift_right']:+.6f}; difference "
               f"{1000 * abs(info['shift_left'] - info['shift_right']):.3f} meV)")
+        print(f"{'Own Fermi level:':20s}mu_f = delta - pristine_shift = {info['dev_eshift']:+.6f} - "
+              f"({self.pristine_shift:+.6f}) = {info['dev_eshift'] - self.pristine_shift:+.6f} eV "
+              "(device frame, electrode E_F = 0)")
         print(f"{'':20s}on-site RMS residual left {1000 * info['rms_onsite_left']:.3f} / right "
               f"{1000 * info['rms_onsite_right']:.3f} meV, geometry mismatch left "
               f"{info['geometry_left']:.4f} / right {info['geometry_right']:.4f} Ang")
@@ -5070,6 +4280,639 @@ class DFTDevice(_BuilderPlotMixin):
         print(f"Distance:           {adist:.3f} Ang (anchors), {dist:.3f} Ang (centers)")
 
 # ===========================================================================
+# Chemical potential of the reference (end of the contour) and in-gap state counts
+# ===========================================================================
+# Frames. Every device Hamiltonian is in the frame of the pruned pristine cell H0 (device
+# frame). prune_ham shifts H0 by `pristine_shift` (band alignment, e.g. 'vb') so that its band
+# edges sit where the DFT electrode has them; the electrode Fermi level is E = 0. A DFT file
+# whose Hamiltonian is shifted by `shift` to match H0 (DFTDevice: align_defect_to_electrodes;
+# superposition: the end-cell fit of each single-defect file) has its OWN Fermi level at
+#     mu_f = shift - pristine_shift
+# in the device frame: the band-alignment shift corrects the pruned basis, not the electron
+# count of the file, so mu_f does not depend on the basis (H0-H1 n3 FM device: +0.0945 eV with
+# pz, +0.0948 eV with pz+dpi+sigma[3]; tests of 9 Dec 2026).
+# The contour must end where the reference holds the electrons of the DFT state(s):
+#   gapped electrodes    every mu inside the electrode gap describes the same electrodes, so the
+#                        contour ends at mu_f (contour energies E -> E + mu_f). Required: no
+#                        electrode state between 0 and mu_f. Acceptors/donors (B, N, P, charge
+#                        transfer) need it; neutral sp3 adatoms (H) have mu_f inside the same
+#                        window as 0 and do not change. 2B-7AGNR19 (SZP): the electrode Fermi
+#                        level filled the two empty minority B levels (J +2.5 meV vs -5.3 DFT).
+#   metallic electrodes  the electrodes are a reservoir: mu = 0. |mu_f| > mu_tol means the
+#                        periodic file holds another charge state (finite-size doping, ~1/L):
+#                        recompute with TranSiesta or a longer cell.
+#   TranSiesta (0 V)     the file is already in the electrode frame: mu = 0 (its chemical
+#                        potential); mu_f is then the alignment residual (~0).
+#   superposition        mu_f of the two single-defect files, which must agree within mu_tol.
+# In-gap check (exact integers, Sylvester's law of inertia):
+#   expected  in-gap levels of the DFT state(s) below their own Fermi level, per spin: the full
+#             DFT files at Gamma, eigenvalues of (H_s, S) in (E_lo - mu_f, E_F,s) from the
+#             inertia of H_s - E S at both ends (fixed-spin-moment files: own E_F per spin);
+#             superposition: the two files combined as in the reference (AFM: j's spins swapped;
+#             nonmagnetic reference: half the total, which must be an integer).
+#   actual    bound states of the reference used by the kernel below mu, per spin: zeros of
+#             det M(E), M(E) = E S - H_s - Sigma_L(E) - Sigma_R(E) [- U_s(E), Dyson system]. In
+#             the gap M is Hermitian and dM/dE = X^H S X > 0, so each bound state lowers the
+#             number of negative eigenvalues of M by one:
+#                 N(E1, E2) = n_-(M(E1)) - n_-(M(E2)) + P(E1, E2)
+#             P = poles of the lead self-energies (surface states of the isolated semi-infinite
+#             electrodes, counted on a two-cell pristine chain with the same leads) and of the
+#             folded adatom self-energies (eigenvalues of (H_AA, S_AA)). One sparse LU per
+#             energy and spin (symmetric mode, diagonal pivots, U = D L^H); dense Bunch-Kaufman
+#             LDL^H when the sparse factor needed row interchanges.
+#   window    (E_lo, mu), E_lo = VBM + edge_margin (excludes the folded band-edge states of the
+#             periodic files), and (mu - mu_margin, mu + mu_margin), which must hold no level.
+# Results of the pruned basis that misplace the in-gap levels (pz, pz+dpi for H adatoms) fail
+# the check at mu_f; a wrong contour end fails it only at that end (the report tells which).
+CHEMICAL_POTENTIAL_MODES = ("auto", "electrode", "file")
+CHECK_MODES = ("warn", "error", "off")
+KB_EV = 8.617333262e-5
+
+def _fsm_fermi_spin(file) -> Tuple[float, float]:
+    """Own Fermi level of each spin of a DFT file in the frame read_hamiltonian returns:
+    (0, 0), or +-(Ef_up - Ef_dn)/2 for a fixed-spin-moment file whose uniform splitting was
+    removed (fsm_correction): H_s -> H_s + (Ef_s - (Ef_up + Ef_dn)/2) S."""
+    ef = FSM_LOG.get(str(file))
+    if ef is None:
+        return 0.0, 0.0
+    h = 0.5 * (float(ef[0]) - float(ef[1]))
+    return h, -h
+
+def transiesta_info(file) -> dict:
+    """Is `file` a TranSiesta run? Reads the fdf given (for a .TSHS / .HSX: the fdf files next
+    to it): SolutionMethod transiesta and TS.Voltage (V or eV; 0 when absent; %include'd files
+    are not followed: pass transiesta=True to DFTDevice in that case).
+    Returns dict(transiesta=bool, voltage_eV=float or None, fdf=str or None)."""
+    p = Path(str(file))
+    cands = [p] if p.suffix.lower() == ".fdf" else sorted(p.parent.glob("*.fdf"))
+    scale = {"ev": 1.0, "v": 1.0, "mev": 1e-3, "mv": 1e-3, "ry": 13.605693123,
+             "hartree": 27.211386246, "ha": 27.211386246}
+    norm = lambda s: s.lower().replace("_", "").replace("-", "").replace(".", "")
+    for f in cands:
+        try:
+            text = f.read_text(errors="ignore")
+        except OSError:
+            continue
+        method, volt = None, 0.0
+        for line in text.splitlines():
+            s = line.split("#")[0].split("!")[0].strip()
+            parts = s.split()
+            if len(parts) < 2:
+                continue
+            key = norm(parts[0])
+            if key == "solutionmethod":
+                method = parts[1].lower()
+            elif key == "tsvoltage":
+                try:
+                    v = float(parts[1].replace("d", "e").replace("D", "E"))
+                except ValueError:
+                    continue
+                volt = v * scale.get(parts[2].lower() if len(parts) > 2 else "ev", 1.0)
+        if method is not None and method.startswith("trans"):
+            return dict(transiesta=True, voltage_eV=float(volt), fdf=str(f))
+    return dict(transiesta=False, voltage_eV=None, fdf=None)
+
+def electrode_band_edges(H, axis: int = 0, nk: int = 201, mu: float = 0.0,
+                         metal_gap: float = 0.05) -> dict:
+    """Band edges of an electrode around mu from its bands along the transport axis
+    (k in [0, 1/2], time reversal; both spins of a polarized H).
+    Returns dict(vbm, cbm, gap, metallic, nk): metallic when the gap around mu is below
+    metal_gap (eV) or a band crosses mu."""
+    spins = (0, 1) if H.spin.is_polarized else (None,)
+    vbm, cbm = -np.inf, np.inf
+    for k in np.linspace(0.0, 0.5, int(nk)):
+        kv = np.zeros(3)
+        kv[axis] = k
+        for s in spins:
+            e = H.eigh(k=kv) if s is None else H.eigh(k=kv, spin=s)
+            below, above = e[e < mu], e[e >= mu]
+            if below.size:
+                vbm = max(vbm, float(below.max()))
+            if above.size:
+                cbm = min(cbm, float(above.min()))
+    gap = cbm - vbm
+    return dict(vbm=float(vbm), cbm=float(cbm), gap=float(gap),
+                metallic=bool(not np.isfinite(gap) or gap < metal_gap), nk=int(nk))
+
+def _ldl_negative(M) -> int:
+    """Negative eigenvalues of a dense Hermitian matrix from its Bunch-Kaufman LDL^H."""
+    import scipy.linalg as sla
+    _, D, _ = sla.ldl(np.asarray(M), hermitian=True)
+    n, i, neg = D.shape[0], 0, 0
+    while i < n:
+        if i + 1 < n and D[i + 1, i] != 0:
+            neg += int(np.sum(np.linalg.eigvalsh(D[i:i + 2, i:i + 2]) < 0))
+            i += 2
+        else:
+            neg += int(np.real(D[i, i]) < 0)
+            i += 1
+    return neg
+
+def negative_inertia(M, dense_max: int = 6000, pivot_rtol: float = 1e-12) -> int:
+    """Number of negative eigenvalues of a Hermitian matrix (Sylvester's law of inertia).
+
+    Sparse input: one sparse LU in symmetric mode with diagonal pivots (then U = D L^H and the
+    signs of diag(U) give the inertia). If the factorization needed row interchanges or a pivot
+    is below pivot_rtol * max|pivot|, a dense Bunch-Kaufman LDL^H is used (n <= dense_max)."""
+    if sparse.issparse(M):
+        A = sparse.csc_matrix(M)
+        try:
+            lu = splu(A, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                      options=dict(SymmetricMode=True))
+            d = lu.U.diagonal()
+            amax = float(np.abs(d).max()) if d.size else 1.0
+            if np.array_equal(lu.perm_r, lu.perm_c) and float(np.abs(d).min()) > pivot_rtol * amax:
+                return int(np.sum(d.real < 0))
+        except RuntimeError:                          # exactly singular: dense fallback
+            pass
+        if A.shape[0] > dense_max:
+            raise RuntimeError(f"inertia: the sparse factor of a {A.shape[0]}-orbital matrix needed "
+                               f"pivoting and the dense fallback is limited to {dense_max}")
+        M = A.toarray()
+    return _ldl_negative(M)
+
+def count_file_levels(H, spin, lo: float, hi: float, k=(0, 0, 0)) -> int:
+    """Eigenvalues of (H_s(k), S(k)) of a (periodic) DFT Hamiltonian in (lo, hi), exact:
+    n_-(H - hi S) - n_-(H - lo S). spin: 0/1 (polarized) or None."""
+    kv = np.asarray(k, dtype=float)
+    Hk = H.Hk(k=kv, format="csr") if (spin is None or not H.spin.is_polarized) \
+        else H.Hk(k=kv, spin=int(spin), format="csr")
+    Sk = H.Sk(k=kv, format="csr")
+    herm = lambda A: (0.5 * (A + A.conj().T)).tocsc()
+    return negative_inertia(herm(Hk - hi * Sk)) - negative_inertia(herm(Hk - lo * Sk))
+
+def _matrix_function(H, HamL, HamR, semi_L, semi_R, left_orbs, right_orbs, lead_eta=1e-5,
+                     U=None):
+    """M(E, spin) = E S - H_s - Sigma_L(E) - Sigma_R(E) [- U(E, spin)] at Gamma, Hermitian part.
+    H polarized: spin 0/1 picks H_s; unpolarized: one H, spin only passed to U ('nm', 0, 1)."""
+    n, k0 = H.no, np.zeros(3)
+    S = sparse.csr_matrix(H.Sk(k=k0, format="csr"), dtype=complex)
+    pol = H.spin.is_polarized
+    mats = ({s: sparse.csr_matrix(H.Hk(k=k0, spin=s, format="csr"), dtype=complex) for s in (0, 1)}
+            if pol else {None: sparse.csr_matrix(H.Hk(k=k0, format="csr"), dtype=complex)})
+    leads = recursive_leads_from_hamiltonians(
+        H_device=H, HamL=HamL, semi_L=semi_L, HamR=HamR, semi_R=semi_R,
+        left_orbs=left_orbs, right_orbs=right_orbs, eta=lead_eta, polarized_leads=False)
+
+    def M(E, spin):
+        A = E * S - mats[spin if pol else None] - _lead_embedding(n, leads(E, k0, 0))
+        if U is not None:
+            A = A - U(E, spin)
+        A = sparse.csc_matrix(A)
+        return 0.5 * (A + A.conj().T)
+    return M
+
+def _lead_pole_function(HamL, HamR, semi_L, semi_R, axis: int = 0, lead_eta: float = 1e-5):
+    """P(E1, E2): poles of the two lead self-energies in (E1, E2) (surface states of the isolated
+    semi-infinite electrodes), counted on a two-cell pristine chain with the same leads (which
+    has no bound state): P = n_-(M_p(E2)) - n_-(M_p(E1))."""
+    if HamL.no != HamR.no:
+        raise ValueError("the lead-pole count needs electrodes of the same size")
+    Hp = HamL.tile(2, axis)
+    Hp.set_nsc([1 if i == axis else None for i in range(3)])
+    nl = HamL.no
+    Mp = _matrix_function(Hp, HamL, HamR, semi_L, semi_R, np.arange(nl), np.arange(nl, 2 * nl),
+                          lead_eta)
+    cache = {}
+
+    def nneg(E):
+        if E not in cache:
+            cache[E] = negative_inertia(Mp(E, None))
+        return cache[E]
+    return lambda E1, E2: nneg(E2) - nneg(E1)
+
+def _adatom_poles(system, E1, E2, spin) -> int:
+    """Poles of the folded adatom self-energies in (E1, E2): eigenvalues of (H_AA, S_AA)."""
+    import scipy.linalg as sla
+    n = 0
+    for ad in getattr(system, "adatoms", []) or []:
+        H_AA = 0.5 * (ad.H_HH[0] + ad.H_HH[1]) if spin == "nm" else ad.H_HH[spin]
+        e = sla.eigh(np.asarray(H_AA), np.asarray(ad.S_HH), eigvals_only=True)
+        n += int(np.sum((e > E1) & (e < E2)))
+    return n
+
+COUNT_NUDGE = 1e-4 * np.sqrt(2.0)       # eV: count windows are evaluated at E + nudge
+
+class _ReferenceCounter:
+    """Bound states of the reference of a built object in an energy window, per spin channel.
+
+    Every window (E1, E2) is evaluated at (E1 + nudge, E2 + nudge): an energy that coincides
+    with a pole of the lead self-energies (surface states of the electrodes; exactly E = 0 in a
+    particle-hole symmetric tight-binding ribbon whose end is zigzag-like) or with a level makes
+    M(E) singular and its inertia undefined. The nudge (0.14 meV, irrational) is far below the
+    margin of the check (mu_margin >= 5 meV)."""
+
+    def __init__(self, obj, method: str, axis: int = 0, lead_eta: float = 1e-5,
+                 nudge: float = COUNT_NUDGE):
+        self.obj = obj
+        dyson = type(obj).__name__ == "DysonSystem"
+        if dyson:
+            self.spins = ("nm",) if method == "rkky_sup" else (0, 1)
+            sdev = _SparseDevice(obj)
+            self.M = _matrix_function(obj.H, obj.HamL, obj.HamR, obj.semi_L, obj.semi_R,
+                                      obj.left_orbs, obj.right_orbs, lead_eta, U=sdev.U)
+        else:
+            H = obj.reference(method)
+            self.spins = (0, 1) if H.spin.is_polarized else ("nm",)
+            self.M = _matrix_function(H, obj.HamL, obj.HamR, obj.semi_L, obj.semi_R,
+                                      obj.left_orbs, obj.right_orbs, lead_eta)
+        self.dyson = dyson
+        self.nudge = float(nudge)
+        self.P = _lead_pole_function(obj.HamL, obj.HamR, obj.semi_L, obj.semi_R, axis, lead_eta)
+        self._n = {}
+
+    def _nneg(self, E, s):
+        key = (round(float(E), 12), s)
+        if key not in self._n:
+            self._n[key] = negative_inertia(self.M(float(E), s))
+        return self._n[key]
+
+    def count(self, E1, E2, spin) -> int:
+        if E2 <= E1:
+            return 0
+        E1, E2 = float(E1) + self.nudge, float(E2) + self.nudge
+        n = self._nneg(E1, spin) - self._nneg(E2, spin) + self.P(E1, E2)
+        if self.dyson:
+            n += _adatom_poles(self.obj, E1, E2, spin)
+        return int(n)
+
+@dataclass(eq=False)
+class FermiReport:
+    """Chemical potential of the reference (where the contour ends) and the in-gap check."""
+    mu: float                              # contour end, device frame (eV): E -> E + mu
+    source: str                            # 'file', 'electrode', 'transiesta', 'manual', ...
+    requested: str
+    electrode: Dict
+    files: List[Dict]
+    mu_f: Optional[float]                  # own Fermi level of the file(s), device frame
+    pristine_shift: float
+    counts: Dict = field(default_factory=dict)
+    window: Dict = field(default_factory=dict)
+    problems: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    seconds: Dict = field(default_factory=dict)
+    check: str = "warn"
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+    def as_dict(self) -> dict:
+        """JSON-safe copy (run_config.json)."""
+        def clean(v):
+            if isinstance(v, dict):
+                return {str(k): clean(x) for k, x in v.items()}
+            if isinstance(v, (list, tuple)):
+                return [clean(x) for x in v]
+            if isinstance(v, (np.floating, float)):
+                return float(v) if np.isfinite(v) else None
+            if isinstance(v, (np.integer,)):
+                return int(v)
+            if isinstance(v, np.bool_):
+                return bool(v)
+            return v
+        return clean(dict(mu=self.mu, source=self.source, requested=self.requested,
+                          electrode=self.electrode, files=self.files, mu_f=self.mu_f,
+                          pristine_shift=self.pristine_shift, counts=self.counts,
+                          window=self.window, problems=self.problems, notes=self.notes,
+                          seconds=self.seconds, check=self.check, ok=self.ok))
+
+    def report(self) -> str:
+        el = self.electrode
+        lines = []
+        kind = "metallic" if el.get("metallic") else "gapped"
+        lines.append(f"{'Electrodes:':20s}{kind}, VBM {el.get('vbm', np.nan):+.4f} / CBM "
+                     f"{el.get('cbm', np.nan):+.4f} eV (gap {el.get('gap', np.nan):.4f} eV, "
+                     f"{el.get('nk', 0)} k), electrode E_F = 0")
+        for f in self.files:
+            fs = f.get("fermi_spin", (0.0, 0.0))
+            fsm = (f"; fixed spin moment: own E_F up {fs[0]:+.4f}, dn {fs[1]:+.4f} eV"
+                   if abs(fs[0]) > 1e-9 else "")
+            lines.append(f"{('Own E_F ' + f['label'] + ':'):20s}shift {f['shift']:+.4f} - pristine_shift "
+                         f"{self.pristine_shift:+.4f} = mu_f {f['mu_f']:+.4f} eV{fsm}")
+        src = {"file": "own Fermi level of the DFT file(s)",
+               "electrode": "electrode Fermi level",
+               "electrode (metallic)": "electrode Fermi level (metallic electrodes: reservoir)",
+               "transiesta": "TranSiesta chemical potential (0 V)",
+               "manual": "given", "periodic": "own Fermi level of the periodic cell",
+               "electrode (no file data)": "electrode Fermi level (no Fermi data in this build)"}
+        lines.append(f"{'Contour end:':20s}mu = {self.mu:+.4f} eV, {src.get(self.source, self.source)}"
+                     f"; contour energies E -> E + mu")
+        if self.counts:
+            w = self.window
+            lines.append(f"{'In-gap window:':20s}({w['E_lo']:+.4f}, mu) eV device frame; no level "
+                         f"allowed within +-{1000 * w['margin']:.1f} meV of mu")
+            lines.append(f"{'':20s}{'channel':>8s} {'expected (DFT)':>15s} {'reference':>10s}"
+                         f" {'ref. at mu_f':>13s} {'ref. at 0':>10s} {'near mu':>8s}")
+            for ch, c in self.counts.items():
+                ex = "-" if c.get("expected") is None else f"{c['expected']:g}"
+                lines.append(f"{'':20s}{ch:>8s} {ex:>15s} {c['actual']:>10d} "
+                             f"{c.get('actual_at_mu_f', c['actual']):>13d} "
+                             f"{c.get('actual_at_0', c['actual']):>10d} {c['near_mu']:>8d}")
+        for n_ in self.notes:
+            lines.append(f"{'Note:':20s}{n_}")
+        if self.problems:
+            for p in self.problems:
+                lines.append(f"{'PROBLEM:':20s}{p}")
+        else:
+            lines.append(f"{'Check:':20s}" + ("passed" if self.counts else "no count (see notes)"))
+        if self.seconds:
+            lines.append(f"{'Time:':20s}" + ", ".join(f"{k} {v:.2f} s" for k, v in self.seconds.items()))
+        return "\n".join(lines)
+
+def _combined_expected(files, per_file, channel):
+    """Expected in-gap count of a reference channel from the counts of its files."""
+    if channel == "nm":
+        tot = sum(n[0] + n[1] for n in per_file)
+        return tot / 2.0
+    s = int(channel)
+    out = 0
+    for f, n in zip(files, per_file):
+        sign = int(f.get("spin_sign", 1))
+        out += n[s] if sign > 0 else n[1 - s]
+    return out
+
+def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
+                                 pristine_shift: Optional[float] = None,
+                                 contour_T: Optional[float] = None, mu_tol: float = 0.05,
+                                 in_gap_check: str = "error", edge_margin: float = 0.03,
+                                 mu_margin: Optional[float] = None, metal_gap: float = 0.05,
+                                 lead_eta: float = 1e-5, nk_bands: int = 101,
+                                 verbose: bool = True, stacklevel: int = 2) -> FermiReport:
+    """Where the contour of `method` must end on the built object, with the in-gap check.
+
+    obj        : Device (DFTDevice, Superposition) or DysonSystem (SuperpositionDyson), built
+                 by this version (obj.info['fermi']); a PeriodicDevice returns mu = 0.
+    mu         : 'auto' (default: own Fermi level of the file(s) with gapped electrodes; the
+                 electrode Fermi level with metallic electrodes; the TranSiesta chemical
+                 potential for a TranSiesta file), 'electrode' (0, the behaviour before 9 Dec
+                 2026), 'file' (own Fermi level whatever the electrodes) or a float (eV, device
+                 frame).
+    H0_full    : full DFT pristine electrode (prune_ham's second output): band edges of the
+                 window of the expected count; None -> the pruned electrode's edges.
+    pristine_shift : band-alignment shift of H0 (prune_ham's third output); None -> the value
+                 the builder stored.
+    contour_T  : temperature of the contour (K): mu_margin defaults to max(5 k_B T, 5 meV).
+    mu_tol     : tolerance (eV) on |mu_i - mu_j| of the two single-defect files, on |mu_f| with
+                 metallic electrodes and on the TranSiesta alignment residual.
+    in_gap_check : 'error' (default: raise ValueError on any problem), 'warn' (warning only) or
+                 'off' (no count; problems with mu are still warned).
+    edge_margin : the count window starts at VBM + edge_margin (excludes the folded band-edge
+                 states of the periodic DFT files).
+    metal_gap  : electrodes with a gap below this (eV) are treated as metallic.
+    Returns a FermiReport (report(), as_dict(), mu)."""
+    import time
+    if in_gap_check not in CHECK_MODES:
+        raise ValueError(f"in_gap_check must be one of {CHECK_MODES}")
+    method = canonical_method(method)
+    method = {"frozen": "liechtenstein", "frozen_sup": "liechtenstein_sup"}.get(method, method)
+    t_all = time.perf_counter()
+    requested = repr(float(mu)) if isinstance(mu, (int, float, np.floating)) and not isinstance(mu, bool) \
+        else str(mu).lower()
+    if not isinstance(mu, (int, float, np.floating)) and requested not in CHEMICAL_POTENTIAL_MODES:
+        raise ValueError(f"mu must be a float or one of {CHEMICAL_POTENTIAL_MODES}")
+    if getattr(obj, "kind", None) == "periodic":
+        return FermiReport(0.0, "periodic", requested, {}, [], 0.0, 0.0, check=in_gap_check,
+                           notes=["periodic cell: the contour ends at the cell's own Fermi level"])
+    fermi = dict((getattr(obj, "info", None) or {}).get("fermi") or {})
+    ps = float(fermi.get("pristine_shift", 0.0)) if pristine_shift is None else float(pristine_shift)
+    files = []
+    for f in fermi.get("files", []):
+        f = dict(f)
+        f["fermi_spin"] = tuple(float(x) for x in f.get("fermi_spin", (0.0, 0.0)))
+        f["mu_f"] = float(f["shift"]) - ps
+        files.append(f)
+    ts = dict(fermi.get("transiesta") or {})
+    axis = int(fermi.get("axis", 0))
+    kT = KB_EV * (float(contour_T) if contour_T else 50.0)
+    w = float(mu_margin) if mu_margin is not None else max(5.0 * kT, 0.005)
+    problems, notes, seconds = [], [], {}
+
+    t0 = time.perf_counter()
+    el = electrode_band_edges(obj.HamL, axis=axis, nk=nk_bands, metal_gap=metal_gap)
+    el_ref = el
+    if H0_full is not None:
+        el_ref = electrode_band_edges(H0_full, axis=axis, nk=max(41, nk_bands // 5), metal_gap=metal_gap)
+        el["vbm_full"], el["cbm_full"] = el_ref["vbm"], el_ref["cbm"]
+    seconds["electrode bands"] = time.perf_counter() - t0
+    mu_f = float(np.mean([f["mu_f"] for f in files])) if files else None
+    if len(files) > 1:
+        spread = max(f["mu_f"] for f in files) - min(f["mu_f"] for f in files)
+        if spread > mu_tol:
+            problems.append(f"the own Fermi levels of the single-defect files differ by "
+                            f"{1000 * spread:.1f} meV (> mu_tol {1000 * mu_tol:.0f} meV): "
+                            + ", ".join(f"{f['label']} {f['mu_f']:+.4f}" for f in files)
+                            + " eV; the superposition holds no common Fermi level")
+
+    # -- contour end --------------------------------------------------------------
+    if requested not in CHEMICAL_POTENTIAL_MODES:
+        mu_ref, source = float(mu), "manual"
+    elif requested == "electrode":
+        mu_ref, source = 0.0, "electrode"
+    elif ts.get("transiesta"):
+        mu_ref, source = 0.0, "transiesta"
+        notes.append(f"TranSiesta file ({ts.get('fdf')}, V = {ts.get('voltage_eV', 0.0):g} eV): "
+                     "the contour ends at its chemical potential")
+        if mu_f is not None and abs(mu_f) > mu_tol:
+            problems.append(f"TranSiesta file: alignment residual {1000 * mu_f:+.1f} meV (> mu_tol): "
+                            "the device ends do not match the electrodes (buffer too short or "
+                            "another electrode file)")
+        if not el["metallic"]:
+            notes.append("gapped electrodes: TranSiesta filled the in-gap levels up to the "
+                         "electrode chemical potential; check the region moments (charged "
+                         "defects lose their moment)")
+    elif mu_f is None:
+        mu_ref, source = 0.0, "electrode (no file data)"
+        notes.append("this build stores no Fermi data (built before 9 Dec 2026 or by hand): "
+                     "rebuild for mu='auto'")
+    elif el["metallic"] and requested == "auto":
+        mu_ref, source = 0.0, "electrode (metallic)"
+        if abs(mu_f) > mu_tol:
+            problems.append(f"metallic electrodes: the own Fermi level of the file is "
+                            f"{1000 * mu_f:+.1f} meV from the electrode Fermi level (> mu_tol): "
+                            "the periodic file holds another charge state (finite-size doping); "
+                            "use a TranSiesta reference or a longer cell")
+    else:
+        mu_ref, source = mu_f, "file"
+        if not el["metallic"]:
+            lo, hi = min(0.0, mu_ref), max(0.0, mu_ref)
+            if lo < el["vbm"] + w or hi > el["cbm"] - w:
+                msg = (f"the own Fermi level mu_f = {mu_ref:+.4f} eV is not inside the electrode gap "
+                       f"({el['vbm']:+.4f}, {el['cbm']:+.4f}) with margin {1000 * w:.1f} meV: moving "
+                       "the contour end there would change the electrode occupation")
+                if requested == "auto":
+                    mu_ref, source = 0.0, "electrode"
+                    msg += "; the contour ends at the electrode Fermi level instead"
+                problems.append(msg)
+
+    # -- counts ----------------------------------------------------------------
+    counts, window = {}, {}
+    if in_gap_check == "off":
+        notes.append("in_gap_check='off': no count")
+    elif el["metallic"]:
+        notes.append("metallic electrodes: no in-gap count (the Fermi level is set by the leads)")
+    elif method == "rkky":
+        notes.append("rkky: pristine G0 has no in-gap state, mu anywhere in the gap gives the same J")
+    else:
+        E_lo = el["vbm"] + edge_margin
+        window = dict(E_lo=E_lo, margin=w, edge_margin=edge_margin)
+        if mu_ref - w <= E_lo:
+            problems.append(f"mu = {mu_ref:+.4f} eV lies within edge_margin of the valence band "
+                            f"({el['vbm']:+.4f} eV): no reliable count")
+        else:
+            t0 = time.perf_counter()
+            counter = _ReferenceCounter(obj, method, axis=axis, lead_eta=lead_eta)
+            for ch in counter.spins:
+                c = dict(actual=counter.count(E_lo, mu_ref, ch),
+                         near_mu=counter.count(mu_ref - w, mu_ref + w, ch))
+                if mu_f is not None and abs(mu_f - mu_ref) > 1e-9 and E_lo < mu_f - 1e-9:
+                    c["actual_at_mu_f"] = counter.count(E_lo, mu_f, ch)
+                if abs(mu_ref) > 1e-9 and E_lo < -1e-9:
+                    c["actual_at_0"] = counter.count(E_lo, 0.0, ch)
+                counts["up" if ch == 0 else "dn" if ch == 1 else "nm"] = c
+            seconds["reference count"] = time.perf_counter() - t0
+            # expected: the DFT state(s)
+            if files and source != "transiesta":
+                t0 = time.perf_counter()
+                lo_dev = el_ref["vbm"] + edge_margin
+                per_file = []
+                for f in files:
+                    Hf = read_hamiltonian(f["file"])
+                    fs = _fsm_fermi_spin(f["file"])
+                    f["fermi_spin"] = fs
+                    pol = Hf.spin.is_polarized
+                    n_sp = []
+                    for s in (0, 1):
+                        lo_f = lo_dev - f["mu_f"]
+                        n_sp.append(count_file_levels(Hf, s if pol else None, lo_f, fs[s])
+                                    if fs[s] > lo_f else 0)
+                    f["in_gap_below_E_F"] = tuple(n_sp)
+                    per_file.append(n_sp)
+                for ch, key in ((0, "up"), (1, "dn"), ("nm", "nm")):
+                    if key in counts:
+                        counts[key]["expected"] = _combined_expected(files, per_file, ch)
+                seconds["DFT count"] = time.perf_counter() - t0
+            elif source == "transiesta":
+                notes.append("TranSiesta file: the reference IS the DFT state (no expected count)")
+            # verdicts
+            for key, c in counts.items():
+                ex = c.get("expected")
+                if key == "nm" and ex is not None and abs(ex - round(ex)) > 1e-9:
+                    problems.append("nonmagnetic reference: the files hold an odd number of in-gap "
+                                    "electrons, a level is half filled and pins E_F (ill-defined)")
+                elif ex is not None and int(round(ex)) != c["actual"]:
+                    at_f = c.get("actual_at_mu_f")
+                    at_0 = c.get("actual_at_0")
+                    if source != "file" and at_f is not None and at_f == int(round(ex)):
+                        why = (f"at the own Fermi level of the file (mu_f = {mu_f:+.4f} eV) the "
+                               "reference holds the DFT occupation: use mu='auto'")
+                    elif source == "file" and at_0 is not None and at_0 == int(round(ex)):
+                        why = ("the electrode Fermi level would give the DFT occupation here; "
+                               "check the alignment shifts")
+                    else:
+                        why = ("the reference itself places levels on the other side of the "
+                               "file's Fermi level: the pruned basis (or the superposition) "
+                               "misplaces the in-gap levels; use a larger basis")
+                    problems.append(f"channel {key}: the reference holds {c['actual']} in-gap "
+                                    f"level(s) below mu, the DFT state {ex:g}; {why}")
+                if c["near_mu"] and key == "nm":
+                    problems.append(f"spin-averaged reference ({method}): {c['near_mu']} level(s) "
+                                    f"within {1000 * w:.1f} meV of mu: a half-filled level at the "
+                                    "Fermi level (unpaired electron); no expansion around it exists")
+                elif c["near_mu"]:
+                    problems.append(f"channel {key}: {c['near_mu']} level(s) of the reference "
+                                    f"within {1000 * w:.1f} meV of mu: the occupation is set by "
+                                    "the Fermi tail of the contour")
+    seconds["total"] = time.perf_counter() - t_all
+    rep = FermiReport(float(mu_ref), source, requested, el, files, mu_f, ps, counts, window,
+                      problems, notes, seconds, check=in_gap_check)
+    if verbose:
+        _section("Chemical potential of the reference")
+        print(rep.report())
+        _close()
+    if problems:
+        msg = "Chemical potential / in-gap check:\n  - " + "\n  - ".join(problems)
+        if in_gap_check == "error":
+            raise ValueError(msg)
+        warnings.warn(msg, stacklevel=stacklevel)
+    return rep
+
+def fermi_levels(obj, window: float = 1.0, k=(0, 0, 0), pristine_shift: Optional[float] = None) -> dict:
+    """Levels of the DFT file(s) of a built object within +-window of their own Fermi level, at
+    Gamma, in the device frame (E_file + mu_f), per spin: {label: {'up': array, 'dn': array,
+    'mu_f': float, 'fermi_spin': (up, dn)}}."""
+    import scipy.linalg as sla
+    fermi = dict((getattr(obj, "info", None) or {}).get("fermi") or {})
+    ps = float(fermi.get("pristine_shift", 0.0)) if pristine_shift is None else float(pristine_shift)
+    out = {}
+    for f in fermi.get("files", []):
+        Hf = read_hamiltonian(f["file"])
+        mu_f = float(f["shift"]) - ps
+        kv = np.asarray(k, dtype=float)
+        Sk = Hf.Sk(k=kv, format="csr")
+        lv = {}
+        for s, name in ((0, "up"), (1, "dn")):
+            Hk = Hf.Hk(k=kv, spin=s, format="csr") if Hf.spin.is_polarized else Hf.Hk(k=kv, format="csr")
+            if Hf.no <= 4000:
+                e = sla.eigh(Hk.toarray(), Sk.toarray(), eigvals_only=True,
+                             subset_by_value=(-window, window))
+            else:
+                from scipy.sparse.linalg import eigsh
+                kk = 40
+                while True:
+                    e = eigsh(sparse.csc_matrix(Hk), k=min(kk, Hf.no - 2), M=sparse.csc_matrix(Sk),
+                              sigma=0.0, return_eigenvectors=False)
+                    if e.min() < -window and e.max() > window or kk >= Hf.no - 2:
+                        break
+                    kk *= 2
+                e = e[(e > -window) & (e < window)]
+            lv[name] = np.sort(np.real(e)) + mu_f
+        out[f["label"]] = dict(up=lv["up"], dn=lv["dn"], mu_f=mu_f, fermi_spin=_fsm_fermi_spin(f["file"]))
+    return out
+
+def check_device_fermi_level(obj, mu: Optional[float] = None, window: float = 1.0,
+                             pristine_shift: Optional[float] = None, verbose: bool = True) -> dict:
+    """Levels of the DFT file(s) between their own Fermi level and the contour end mu.
+
+    obj : built Device / DysonSystem, or an ExchangeRun (its obj and its contour end).
+    mu  : contour end in the device frame; None -> the run's (run_exchange stores it) or 0
+          (the electrode Fermi level).
+    Prints, per file and spin, the levels within +-window of the own Fermi level and those
+    caught between the two Fermi levels (filled by the contour although empty in the DFT
+    state, or the reverse). Returns dict(mu, levels, caught)."""
+    run_mu = None
+    if hasattr(obj, "config") and hasattr(obj, "obj"):
+        run_mu = (obj.config.get("chemical_potential") or {}).get("mu")
+        obj = obj.obj
+    mu = float(run_mu if mu is None and run_mu is not None else (0.0 if mu is None else mu))
+    lv = fermi_levels(obj, window=window, pristine_shift=pristine_shift)
+    caught = {}
+    if verbose:
+        _section("Fermi levels of the DFT file(s) (device frame)")
+        print(f"{'Contour end:':20s}mu = {mu:+.4f} eV (electrode E_F = 0)")
+    for label, d in lv.items():
+        lo, hi = sorted((d["mu_f"], mu))
+        for s, name in enumerate(("up", "dn")):
+            e = d[name]
+            own = d["mu_f"] + d["fermi_spin"][s]
+            lo_s, hi_s = sorted((own, mu))
+            between = e[(e > lo_s) & (e < hi_s)]
+            caught[(label, name)] = between
+            if verbose:
+                print(f"{(label + ' ' + name + ':'):20s}own E_F {own:+.4f}; levels "
+                      f"{np.array2string(np.round(e, 4), max_line_width=200)}")
+                if between.size:
+                    what = ("filled by the contour although empty in the DFT state" if mu > own
+                            else "emptied by the contour although filled in the DFT state")
+                    print(f"{'':20s}!! {between.size} level(s) between own E_F and mu: "
+                          f"{np.round(between, 4)} -> {what}")
+    if verbose:
+        if not any(v.size for v in caught.values()):
+            print(f"{'Check:':20s}no level between the own Fermi level(s) and mu")
+        _close()
+    return dict(mu=mu, levels=lv, caught=caught)
+
+# ===========================================================================
 # Density of states for every builder
 # ===========================================================================
 def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
@@ -5078,11 +4921,9 @@ def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
                 comm=None, solver: str = "sparse"):
     """DOS of the reference used by `method`, for any builder output.
 
-    obj    : Device (PristineTiled, Superposition, DFTDevice) or DysonSystem
-             (SuperpositionDyson).
-    method : selects the reference Hamiltonian
-             'rkky'                          pristine device
-             'rkky_sup'                      nonmagnetic reference (one channel)
+    obj    : Device (DFTDevice) or DysonSystem (SuperpositionDyson).
+    method : selects the reference
+             'rkky'                          pristine host (DysonSystem)
              'liechtenstein', 'liechtenstein_sup' (and 'lkag', 'lkag_sup')
                                              spin up and down
     Device     -> calculate_dos_embedding on the same A = zS - H - Sigma as the
@@ -5127,7 +4968,6 @@ def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
 #     U_s(z) = dH_s - z dS + sum_adatoms Sigma_A,s(z)          (exact Dyson equation)
 # with dH, dS the superposed single-defect perturbations and Sigma_A the self-energy of a
 # downfolded adatom group, Sigma_A(z) = (H_CA - z S_CA)(z S_AA - H_AA)^(-1)(H_AC - z S_AC).
-#   rkky_sup           G of V = V_i + V_j (spin-averaged; Sigma_A of the average adatom)
 #   liechtenstein_sup  G_s of V_s = sum_d (V_d + s s_d Delta_d / 2)
 # Reference: every single-defect file carries its moment along +z; reference='AFM' reverses
 # defect j (spin channels swapped, Delta_j -> -Delta_j, folded adatom included), 'auto' takes
@@ -5137,21 +4977,20 @@ def compute_dos(obj, method: str, energies, eta: float = 0.01, orbitals=None,
 # Vertices: 'region' (default) = total Delta_i + Delta_j of the superposed state inside each
 # disjoint region (the force theorem rotates each region's field rigidly, partner tail
 # included, as for a two-defect DFT device); 'own' = own Delta of each file (independent
-# insertions, the textbook RKKY vertex). Default 'region' for every method (rkky, rkky_sup,
-# liechtenstein_sup, frozen_sup), so that the three methods share vertices and regions.
-# Downfolding is exact (Loewdin partitioning): rkky_sup / liechtenstein_sup equal the explicit
+# insertions, the textbook RKKY vertex). Default 'region' for every method (rkky,
+# liechtenstein_sup, frozen_sup), so that the methods share vertices and regions.
+# Downfolding is exact (Loewdin partitioning): liechtenstein_sup equals the explicit
 # Superposition builder to machine precision. Vertex term of a folded adatom:
-# liechtenstein_sup Sigma_up - Sigma_dn (exact), rkky_sup its first-order part 'linear'
-# (exact at second order; 'full' warns), rkky none (G0 does not couple the adatom).
+# liechtenstein_sup Sigma_up - Sigma_dn (exact), rkky none (G0 does not couple the adatom).
 # Solvers: 'sparse' (default) one sparse LU per spin and energy with right-hand sides on the
 # vertex orbitals only (G_ji = G_ij^T when A is complex symmetric, checked per energy;
 # otherwise the second column set is solved with the same LU); 'dyson': dense Dyson solve
 # on R, G_RR = (1 - G0_RR U)^(-1) G0_RR (reference implementation, O(|R|^3)).
-DYSON_METHODS = ("rkky", "rkky_sup", "liechtenstein_sup")
+DYSON_METHODS = ("rkky", "liechtenstein_sup")
 
 _ALIASES = {"lkag_sup": "liechtenstein_sup"}
 
-_CHECK_METHODS = ()                 # (rkky is a regular method of the Dyson system since 8 Dec 2026)
+_CHECK_METHODS = ("rkky_sup",)      # removed method, kept for internal tests (internal_checks=True)
 
 def _adatom_symbol(resolved) -> str:
     """Element symbol of the (first) defect atom of a ResolvedDefect (adatom species)."""
@@ -5165,6 +5004,8 @@ def _method(name: str, internal_checks: bool = False) -> str:
     m = name.lower().strip()
     m = _ALIASES.get(m, m)
     allowed = DYSON_METHODS + (_CHECK_METHODS if internal_checks else ())
+    if m == "rkky_sup" and not internal_checks:
+        raise ValueError(RKKY_SUP_REMOVED)
     if m not in allowed:
         hint = ""
         raise ValueError(f"Unknown Dyson method '{name}'. Use one of {DYSON_METHODS}{hint}")
@@ -5177,16 +5018,11 @@ def _method(name: str, internal_checks: bool = False) -> str:
 class FoldedAdatom:
     """Blocks of one adatom (aligned, delta-scaled) and its coupled carbons.
 
-    Explicit split (8 Dec 2026): the adatom is split into chemistry (spin-averaged blocks) and
-    magnetism (up - dn blocks) BEFORE it is folded, like every other atom (V_x is a Hamiltonian
-    average). With P = H_CA - z S_CA, R = H_AC - z S_AC, g = (z S_AA - H_AA)^-1:
-      sigma(z, 'avg')  Sigma_A[H_avg]: the adatom in the spin-averaged reference G_V (rkky_sup)
+    With P = H_CA - z S_CA, R = H_AC - z S_AC, g = (z S_AA - H_AA)^-1:
       sigma(z, s)      Sigma_A^s: the adatom in the spin-s reference G^s (liechtenstein_sup)
-      vertex_full      Sigma^up - Sigma^dn: exact LKAG vertex (all orders in Delta)
-      vertex_linear    its first-order part: exact at second order (rkky_sup)
-    Note Sigma_A[H_avg] != (Sigma^up + Sigma^dn)/2 (folding is nonlinear); the latter would be
-    the 'folded split', which makes the truncated methods depend on which orbitals are folded.
-    rkky (bare G0) uses none of these: G0 does not couple the adatom to the carbons."""
+      sigma(z, 'avg')  Sigma_A[H_avg]: the adatom with spin-averaged blocks (DOS, in-gap count)
+      vertex_full      Sigma^up - Sigma^dn: the vertex of liechtenstein_sup and rkky (all orders)
+      vertex_linear    its first-order part in Delta (internal rkky_sup check, lambda -> 0)"""
     owner: int                      # defect index (0 = i, 1 = j)
     c_loc: np.ndarray               # coupled carbon orbitals, local indices in R
     H_CH: List[np.ndarray]          # per spin
@@ -5209,7 +5045,7 @@ class FoldedAdatom:
         return P, Q, R
 
     def sigma(self, z, spin):
-        """Sigma_A(z) for spin 0/1, or of the spin-averaged blocks ('avg')."""
+        """Sigma_A(z) for spin 0/1 or of the spin-averaged blocks ('avg')."""
         P, Q, R = self._blocks(z, spin)
         return P @ np.linalg.solve(Q, R)
 
@@ -5254,7 +5090,7 @@ class DysonSystem(_PlotMixin):
     anchor_distance: float
     downfold: bool
     info: Dict = field(default_factory=dict)
-    # s_k Delta_k of each defect embedded on R (crossing bonds of the LP of vertices='own')
+    # s_k Delta_k of each defect embedded on R (crossing bonds of the LP of vertex_field='own')
     own_fields: Optional[List["sparse.csr_matrix"]] = None
     # Vertex projection applied by oj_exchange.project_vertices ('lp': loc are the supports,
     # vertex_data['regions'] the regions, vertex_data[model] the LP pieces per defect)
@@ -5264,7 +5100,7 @@ class DysonSystem(_PlotMixin):
 
     @property
     def orbs(self):
-        """Vertex orbitals of i and j in device indices (supports with vertex='lp')."""
+        """Vertex orbitals of i and j in device indices (supports with vertex_projection='lp')."""
         return [self.R[l] for l in self.loc]
 
     @property
@@ -5299,15 +5135,14 @@ class SuperpositionDyson(Superposition):
 
     downfold : None (default) -> True if a defect is an adatom.
                True  -> adatoms folded into their carbons (exact Loewdin partitioning):
-                        G_V carries Sigma_A[spin-averaged blocks], G^s carries Sigma_A^s,
-                        the vertices the adatom splitting seen from the carbons
-                        (rkky_sup: first order, liechtenstein_sup: all orders).
-                        'rkky' (bare G0) has no adatom term; there downfold only keeps
-                        the coupled carbons in the adatom's own region, as for the
-                        other methods, so all methods share the same vertex regions.
-               False -> adatoms removed from the reference (their effect on the
-                        carbons stays in V_x and Delta_x).
-    vertices : default vertex choice of every method of the system: 'region'
+                        G^s carries Sigma_A^s and every vertex the adatom splitting seen
+                        from the carbons, Sigma_A^up - Sigma_A^dn (liechtenstein_sup:
+                        all orders; rkky: the s-d coupling on G0); the coupled carbons
+                        are kept in the adatom's own region.
+               False -> adatoms removed (their effect on the carbons stays in V_x and
+                        Delta_x); only for rkky, whose vertex is then Delta_CC
+                        (run_exchange refuses it for the other methods).
+    vertex_field : default vertex choice of every method of the system: 'region'
                (default, total Delta in each region) or 'own' (own single-defect
                Delta); can be overridden in calculate_exchange_dyson.
     reference: 'FM' (default), 'AFM' (defect j reversed, see the module
@@ -5331,7 +5166,7 @@ class SuperpositionDyson(Superposition):
     def __init__(self, H0, defects, n_dist: int, basis: str = "pz",
                  downfold: Optional[bool] = None, **kwargs):
         super().__init__(H0, defects, n_dist, basis=basis, **kwargs)
-        # None: fold adatoms (explicit split, exact), nothing to fold for heteroatoms
+        # None: fold adatoms (exact Loewdin folding), nothing to fold for heteroatoms
         if downfold is None:
             downfold = any(getattr(sp, "kind", "") == "adatom" for sp in self.specs)
         self.downfold = bool(downfold)
@@ -5400,7 +5235,7 @@ class SuperpositionDyson(Superposition):
             up, dn = embed(H_up), embed(H_dn)
             dH_avg = dH_avg + 0.5 * (up + dn) - host_part(H0m)
             dH_diff = dH_diff + (up - dn)
-            own_dev.append((up - dn).tocsr())          # s_k Delta_k (LP of vertices='own')
+            own_dev.append((up - dn).tocsr())          # s_k Delta_k (LP of vertex_field='own')
             if S_host is not None:
                 dS = dS + embed(S_def) - host_part(S_host)
             support += dev_emb
@@ -5506,8 +5341,9 @@ class SuperpositionDyson(Superposition):
                       embedding_overlap_orbitals=overlap, delta_scale=lam,
                       vertex_overlap_orbitals=0, reference=self.reference_used,
                       reference_rule=self.reference_rule, spin_signs=self.spin_signs,
-                      vertices=self.vertices, region_moments_muB=moment_report,
-                      region_text=self._region_text(), basis=self.basis),
+                      vertices=self.vertex_field, region_moments_muB=moment_report,
+                      region_text=self._region_text(), basis=self.basis,
+                      fermi=self._fermi_info([p["d"] for p in per_defect], shifts)),
             own_fields=[sub(M) for M in own_dev])
         data = [p["d"] for p in per_defect]
         tails = _vertex_tails({"own": (own_v, list(system.orbs)), "region": (tot_v, list(system.orbs))},
@@ -5516,7 +5352,7 @@ class SuperpositionDyson(Superposition):
             _report_defect_electrodes([(d["r"].label, d["ends"]) for d in data], tails,
                                       self.ends_tol, self.overlap_tol, verbose=False)
         if self.verbose:
-            _banner("SuperpositionDyson", "rkky_sup / liechtenstein_sup")
+            _banner("SuperpositionDyson", "rkky / liechtenstein_sup")
             self._report_host(lay, Hhost, anchors, dist, adist, left, right)
             self._report_superposition(
                 data, shifts, rmss, [d["max_delta"] for d in data], overlap,
@@ -5527,7 +5363,7 @@ class SuperpositionDyson(Superposition):
             print(f"Orbitals in R:      {len(R)} of {n} device orbitals")
             print(f"R in electrode cells: {np.intersect1d(R, np.union1d(left, right)).size} orbitals")
             print(f"Overlap correction: {'yes' if dS_R is not None else 'no (orthogonal basis)'}")
-            _report_vertices(self._region_text() + f"; static part; vertices='{self.vertices}' "
+            _report_vertices(self._region_text() + f"; static part; vertex_field='{self.vertex_field}' "
                              "(default of every method of this system)",
                              {"region": (tot_v, list(system.orbs)),
                               "own": (own_v, list(system.orbs))})
@@ -5545,7 +5381,7 @@ class SuperpositionDyson(Superposition):
                           f"down {h_dn:+.3f} eV")
             _close()
         self.built = system
-        return system
+        return _project_built(system, "SuperpositionDyson", self.vertex_projection)
 
 # ===========================================================================
 # Exchange
@@ -5570,7 +5406,7 @@ class _SparseDevice:
             self.ad_index.append((rows.ravel(), cols.ravel()))
 
     def U(self, z, spin):
-        """Device-sized sparse U(z): spin 'nm' (G_V of rkky_sup: V_i + V_j - z dS + Sigma_A[H_avg])
+        """Device-sized sparse U(z): spin 'nm' (spin-averaged V_i + V_j - z dS + Sigma_A[H_avg])
         or 0/1 (G^s of liechtenstein_sup: + s Delta/2 and Sigma_A^s), folded adatoms included.
         rkky uses no U at all (pristine A0)."""
         if spin == "nm":
@@ -5609,7 +5445,7 @@ def _dense(M):
     return M.toarray() if sparse.issparse(M) else np.asarray(M)
 
 def _perturbation(system: DysonSystem, z, spin):
-    """U(z) on R, dense (Dyson solver, DOS): spin 'nm' (rkky_sup) or 0/1 (LKAG)."""
+    """U(z) on R, dense (Dyson solver, DOS): spin 'nm' (spin-averaged) or 0/1 (LKAG)."""
     if spin == "nm":
         M = _dense(system.dH_avg).astype(complex)
     else:
@@ -5629,8 +5465,7 @@ def dos_dyson(system: DysonSystem, method: str, energies, eta: float = 0.01,
               lead_eta: float = 1e-5, solver: str = "sparse", comm=None) -> Optional[dict]:
     """Mulliken DOS of the defect region R (and of folded adatoms) from Dyson.
 
-    method : 'rkky_sup'          nonmagnetic reference H0 + V1 + V2 (one channel)
-             'liechtenstein_sup' (or 'lkag_sup') spin up and down
+    method : 'liechtenstein_sup' (or 'lkag_sup') spin up and down
              'rkky'              pristine host on the same region, for comparison
     For z = E + i*eta:  DOS_a(E) = -Im (G S)_aa / pi  for every orbital a of R.
     G includes the coupling of R to its overlap neighbours, the overlap change
@@ -5647,7 +5482,7 @@ def dos_dyson(system: DysonSystem, method: str, energies, eta: float = 0.01,
     """
 
     m = _method(method, internal_checks=True)
-    spins = ("nm",) if m in ("rkky", "rkky_sup") else (0, 1)
+    spins = ("nm",) if m == "rkky" else (0, 1)
     E = np.asarray(energies, dtype=float)
     H = system.H
     n, R = H.no, system.R
@@ -5732,7 +5567,7 @@ def dos_curves(obj, method: str, builder_name: str, energies, eta: float = 0.01,
     """DOS of the reference of `method` and its comparison curve (rank 0; others None).
 
     rkky                         pristine host on the defect region R (Dyson system)
-    rkky_sup, liechtenstein_sup  defect region R, compared with the pristine host on R
+    liechtenstein_sup            defect region R, compared with the pristine host on R
     liechtenstein                FM device, spin up and down
     orbitals: device builders, None (total DOS), 'region' (defect regions) or indices.
     With comm the energies are distributed over the ranks.
@@ -5749,6 +5584,128 @@ def dos_curves(obj, method: str, builder_name: str, energies, eta: float = 0.01,
     if comm is not None and comm.Get_rank() != 0:
         return None
     return curves
+
+# ===========================================================================
+# Electrodes of a built device: indices and Hamiltonians, written with the results
+# ===========================================================================
+# Every method with electrode self-energies (liechtenstein, frozen, rkky, liechtenstein_sup,
+# frozen_sup) writes, next to ExchangeViz.npz (which holds the electrode atom and orbital
+# indices of the device), the two semi-infinite electrodes themselves: electrodes.npz holds
+# their geometry (positions, cell, Z, nsc, orbital names and radii) and their Hamiltonian and
+# overlap matrices (supercell CSR, one per spin), so that the self-energies, the DOS or the
+# device can be rebuilt from a results folder alone (load_electrodes).
+
+def electrode_info(obj) -> Optional[dict]:
+    """Electrode atoms and orbitals of a built Device / DysonSystem, in device indices, and the
+    semi-infinite directions; None for an object without electrodes (periodic cell)."""
+    if getattr(obj, "HamL", None) is None or getattr(obj, "left_orbs", None) is None:
+        return None
+    g = obj.H.geometry
+    lo = np.asarray(obj.left_orbs, dtype=int)
+    ro = np.asarray(obj.right_orbs, dtype=int)
+    semi_L, semi_R = str(obj.semi_L), str(obj.semi_R)
+    return dict(left_orbs=lo, right_orbs=ro,
+                left_atoms=np.unique(np.asarray(g.o2a(lo), dtype=int)),
+                right_atoms=np.unique(np.asarray(g.o2a(ro), dtype=int)),
+                semi_L=semi_L, semi_R=semi_R, axis=int("ABC".index(semi_L[-1].upper())),
+                na_L=int(obj.HamL.na), no_L=int(obj.HamL.no),
+                na_R=int(obj.HamR.na), no_R=int(obj.HamR.no),
+                orbital_names_left=get_orbital_names(obj.H, lo),
+                orbital_names_right=get_orbital_names(obj.H, ro))
+
+def electrode_summary(obj) -> Optional[dict]:
+    """JSON-safe electrode_info (run_config.json 'electrodes')."""
+    info = electrode_info(obj)
+    if info is None:
+        return None
+    return dict(semi_L=info["semi_L"], semi_R=info["semi_R"], transport_axis=info["axis"],
+                left_atoms=[int(a) for a in info["left_atoms"]],
+                right_atoms=[int(a) for a in info["right_atoms"]],
+                left_orbitals=[int(o) for o in info["left_orbs"]],
+                right_orbitals=[int(o) for o in info["right_orbs"]],
+                electrode_cell_atoms=[info["na_L"], info["na_R"]],
+                electrode_cell_orbitals=[info["no_L"], info["no_R"]],
+                file="electrodes.npz")
+
+def _hamiltonian_arrays(H, prefix: str) -> dict:
+    g = H.geometry
+    no = H.no
+    first = np.asarray(g.firsto[:-1], dtype=int)
+    names = get_orbital_names(H, np.arange(no))
+    radii = np.array([g.atoms[int(a)].orbitals[int(o - first[a])].R
+                      for o, a in zip(range(no), g.o2a(np.arange(no)))], dtype=float)
+    out = {f"{prefix}_xyz": np.asarray(g.xyz), f"{prefix}_cell": np.asarray(g.cell),
+           f"{prefix}_Z": np.asarray(g.atoms.Z), f"{prefix}_nsc": np.asarray(g.nsc),
+           f"{prefix}_orbital_atom": np.asarray(g.o2a(np.arange(no)), dtype=int),
+           f"{prefix}_orbital_names": np.asarray(names, dtype="U32"),
+           f"{prefix}_orbital_R": radii,
+           f"{prefix}_spin": np.asarray(str(H.spin.kind) if hasattr(H.spin, "kind") else
+                                        ("polarized" if H.spin.is_polarized else "unpolarized")),
+           f"{prefix}_polarized": np.asarray(bool(H.spin.is_polarized)),
+           f"{prefix}_orthogonal": np.asarray(bool(H.orthogonal))}
+    nspin = 2 if H.spin.is_polarized else 1
+    mats = [H.tocsr(i) for i in range(nspin)]
+    if not H.orthogonal:
+        mats.append(H.tocsr(H.S_idx))
+    for k, M in enumerate(mats):
+        M = sparse.csr_matrix(M)
+        out[f"{prefix}_m{k}_data"] = M.data
+        out[f"{prefix}_m{k}_indices"] = M.indices
+        out[f"{prefix}_m{k}_indptr"] = M.indptr
+        out[f"{prefix}_m{k}_shape"] = np.asarray(M.shape)
+    out[f"{prefix}_n_matrices"] = np.asarray(len(mats))
+    return out
+
+def _hamiltonian_from_arrays(z, prefix: str):
+    import sisl
+    Z = z[f"{prefix}_Z"]
+    oa = z[f"{prefix}_orbital_atom"]
+    names, radii = z[f"{prefix}_orbital_names"], z[f"{prefix}_orbital_R"]
+    atoms = []
+    for a in range(len(Z)):
+        orbs = []
+        for o in np.flatnonzero(oa == a):
+            try:
+                orbs.append(sisl.AtomicOrbital(str(names[o]), R=float(radii[o])))
+            except Exception:
+                orbs.append(sisl.Orbital(float(radii[o]), tag=str(names[o])))
+        atoms.append(sisl.Atom(int(Z[a]), orbitals=orbs))
+    geom = sisl.Geometry(z[f"{prefix}_xyz"], atoms=atoms, lattice=sisl.Lattice(z[f"{prefix}_cell"]))
+    geom.set_nsc(z[f"{prefix}_nsc"])
+    mats = [sparse.csr_matrix((z[f"{prefix}_m{k}_data"], z[f"{prefix}_m{k}_indices"],
+                               z[f"{prefix}_m{k}_indptr"]), shape=tuple(z[f"{prefix}_m{k}_shape"]))
+            for k in range(int(z[f"{prefix}_n_matrices"]))]
+    orthogonal = bool(z[f"{prefix}_orthogonal"])
+    H_list, S = (mats, None) if orthogonal else (mats[:-1], mats[-1])
+    return sisl.Hamiltonian.fromsp(geom, H_list if len(H_list) > 1 else H_list[0], S=S)
+
+def save_electrodes(path, obj) -> Optional[Path]:
+    """Write the electrodes of a built device (indices and Hamiltonians) to an .npz file."""
+    info = electrode_info(obj)
+    if info is None:
+        return None
+    data = {k: np.asarray(v) for k, v in info.items()}
+    data.update(_hamiltonian_arrays(obj.HamL, "L"))
+    data.update(_hamiltonian_arrays(obj.HamR, "R"))
+    path = Path(path)
+    np.savez_compressed(path, **data)
+    return path
+
+def load_electrodes(path) -> dict:
+    """Electrodes written by run_exchange (results folder or electrodes.npz): dict with HamL,
+    HamR (sisl Hamiltonians), semi_L, semi_R, left_orbs, right_orbs, left_atoms, right_atoms
+    (device indices) and axis. recursive_leads_from_hamiltonians(H_device=..., HamL=...,
+    semi_L=..., ...) rebuilds the self-energies with the device of device.fdf / the build."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / "electrodes.npz"
+    with np.load(path, allow_pickle=False) as z:
+        out = dict(HamL=_hamiltonian_from_arrays(z, "L"), HamR=_hamiltonian_from_arrays(z, "R"),
+                   semi_L=str(z["semi_L"]), semi_R=str(z["semi_R"]), axis=int(z["axis"]))
+        for k in ("left_orbs", "right_orbs", "left_atoms", "right_atoms",
+                  "orbital_names_left", "orbital_names_right"):
+            out[k] = z[k].copy()
+    return out
 
 def save_dos(path, curves: dict, meta: Optional[dict] = None) -> None:
     """Write DOS curves to an .npz file (no pickle)."""

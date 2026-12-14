@@ -1,0 +1,46 @@
+# OpenJij input: single-defect methods (superposition of two single-defect DFT runs)
+system_name     7AGNR
+pristine_file   /home/cluster_mount/J_GNRs/Elec/siesta/siesta.fdf
+
+%block defect_files
+  B1   /home/cluster_mount/J_GNRs/GNR_H0/siesta/siesta.fdf
+  B2   /home/cluster_mount/J_GNRs/GNR_H1/siesta/siesta.fdf  
+%endblock defect_files
+
+
+cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
+
+method          lkag_sup
+
+defect_type     heteroatom
+adatom_species  B
+group_cutoff    0.1                      
+pairs           B1-B1 B2-B2
+N_imp           5
+N_buffer        1
+n_dist          2 3 4 5 6                
+reference       both
+               
+basis             pz+dpi
+mu                auto     
+in_gap_check      warn              
+
+vertex_field      region                
+vertex_projection lp                     
+region            disjoint
+region_assign     nearest
+
+lead_eta          1e-5      
+self_energy_mode  compute
+
+align              vb
+region_wmin        1e-3
+sparsity_atol      1e-6
+temperature_check  error 
+
+orbital_resolved  false
+folder            ../Results/BoronHeteroatoms/LKAG_sup
+write_results     true
+
+
+

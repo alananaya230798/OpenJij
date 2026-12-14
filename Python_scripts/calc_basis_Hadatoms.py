@@ -125,20 +125,21 @@ def table(rows):
         ref = rows.get(key(pair, REF_BASIS))
         refname = ref.get("reference", "?") if ref else "?"
         lines.append(f"\n### {pair[0]}–{pair[1]}, n = {N_DIST}, reference {refname} (auto)")
-        lines.append(f"| Basis | orbitals (device / DFT file) | J (meV) | Δ vs {label(REF_BASIS)} | time (s) |")
-        lines.append("|---|---|---|---|---|")
+        lines.append(f"| Basis | orbitals (device / DFT file) | J (meV) | Δ vs {label(REF_BASIS)} | in-gap count | time (s) |")
+        lines.append("|---|---|---|---|---|---|")
         for b in BASES:
             r = rows.get(key(pair, b))
             if r is None:
-                lines.append(f"| {label(b)} | – | – | – | – |")
+                lines.append(f"| {label(b)} | – | – | – | – | – |")
                 continue
             if "error" in r:
-                lines.append(f"| {label(b)} | failed: {r['error'][:60]} |||| ")
+                lines.append(f"| {label(b)} | failed: {r['error'][:60]} ||||| ")
                 continue
             dev = ("–" if ref is None or "error" in ref or b == REF_BASIS
                    else f"{100 * (r['J'] / ref['J'] - 1):+.2f} %")
+            gap = {True: "ok", False: "levels misplaced"}.get(r.get("in_gap_ok"), "–")
             lines.append(f"| {label(b)} | {r['n_orbitals']} / {r.get('n_orbitals_dft', '?')} | "
-                         f"{r['J']:+.4f} | {dev} | {r['seconds']:.0f} |")
+                         f"{r['J']:+.4f} | {dev} | {gap} | {r['seconds']:.0f} |")
     return "\n".join(lines)
 
 
@@ -194,6 +195,9 @@ for pair in PAIRS:
                                results_name=results_name,
                                write_results=True,
                                self_energy_mode=SELF_ENERGY_MODE,
+                               # a basis scan must also run the small bases, whose in-gap H levels can be
+                               # misplaced: report it (in_gap_ok in the table) instead of stopping (default 'error')
+                               in_gap_check="warn",
                                verbose=(rank == 0), comm=comm)
             row = None
             if rank == 0:
@@ -203,6 +207,8 @@ for pair in PAIRS:
                            n_orbitals_dft=int(_dft_orbitals(pair)),
                            n_atoms=int(run.H.na),
                            n_region=[int(len(o)) for o in run.obj.orbs],
+                           mu_eV=float(run.mu),        # contour end (own Fermi level of the DFT file)
+                           in_gap_ok=bool(run.fermi.ok) if run.fermi is not None else None,
                            seconds=time.perf_counter() - t0,
                            results_dir=str(run.results_dir))
         except Exception as exc:                     # keep going; the row is retried next run

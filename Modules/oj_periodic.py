@@ -7,7 +7,7 @@
       reduced sisl Hamiltonian, overlap and k grid, converted to the OpenJij convention:
           J_OpenJij(I, J) = -2 sum_{a in I, b in J, R} sign(m_a m_b) J^TB2J_ab(R)
       (TB2J: E = -sum_{i != j} J_ij e_i.e_j, pairs twice, J > 0 FM). Identical when the
-      inter-atomic part of Delta inside each region is dropped (vertex='atomic', old 'onsite').
+      inter-atomic part of Delta inside each region is dropped (vertex_projection='atomic').
   Vertex projections as in the device methods (oj_device.VERTEX_MODES): 'lp' (default) adds
       half of every bond crossing a region surface, through the cell boundary too (the real-
       space field of all supercells), so the vertex lives on region + one bond shell.
@@ -142,7 +142,7 @@ class PeriodicDFT:
     def __init__(self, file, basis: str = "pz", defect_type: str = "adatom", species="H", Z=5,
                  z_thresh: float = 0.3, group_cutoff: float = 3.0, axis: int = 0,
                  region: str = "disjoint", weight: str = "delta", w_min: float = 1e-3,
-                 mulliken_column: int = 2, kgrid=None, vertex: str = "lp",
+                 mulliken_column: int = 2, kgrid=None, vertex_projection: str = "lp",
                  verbose: bool = True, **unused):
         if region != "disjoint":
             raise ValueError("the periodic mode supports region='disjoint' only")
@@ -151,7 +151,9 @@ class PeriodicDFT:
         self.file = Path(file)
         self.basis, self.axis = basis, int(axis)
         self.weight, self.w_min, self.mulliken_column = weight, float(w_min), int(mulliken_column)
-        self.vertex = ojd.check_vertex(vertex)
+        if "vertex" in unused:
+            raise TypeError("PeriodicDFT: 'vertex' was renamed 'vertex_projection'")
+        self.vertex = ojd.check_vertex(vertex_projection)
         self.verbose = verbose
         if defect_type == "adatom":
             specs = detect_adatoms(self.file, species=species, z_thresh=z_thresh, axis=axis, expect=2)
@@ -216,7 +218,7 @@ class PeriodicDFT:
             else:
                 D = sparse.csr_matrix(D0[o][:, o])
                 if self.vertex == "atomic":
-                    D = ojd.onsite_vertex(D, g.o2a(o))
+                    D = ojd.atomic_vertex(D, g.o2a(o))
                 orbs.append(o)
             Deltas.append(D)
             shares.append(ojd.lp_vertex(Xfold, o, tol=1e-8)["share"])
@@ -291,7 +293,7 @@ class PeriodicDFT:
 # (i with its own copy at R != 0) use the same formula with j -> i. At R = 0 the i-i (j-j) entry is
 # the intra-region binding (1/2) sum_{a != b} J_ab over pairs of different atoms of the region,
 # kept FOR COMPARISON ONLY (e.g. with an atomistic TB2J model): a rigidly rotated region does not
-# feel it, so it is not part of any defect-defect coupling. With vertex='atomic' it equals the
+# feel it, so it is not part of any defect-defect coupling. With vertex_projection='atomic' it equals the
 # atomistic sum exactly; with 'lp' it is the sum over pairs of atomic LP vertices (exact atom-pair
 # J_ab of the LP); with 'block' the inter-atomic Delta is split by the propagator indices.
 # R runs over the N_k values allowed by the grid (-4..4 for 9 k); longer-range terms alias.
@@ -321,7 +323,7 @@ def unfold_shifts(H, orbs, anchor: int, axis: int = 0, tol: float = 1e-3) -> np.
 def unfolded_vertex(H, orbs, T, axis: int = 0, onsite: bool = False,
                     weights=None) -> sparse.csr_matrix:
     """Dt[a, b] = Delta_{a 0, b (T_b - T_a)} with Delta = H_up - H_dn (real space, the sisl
-    supercell blocks); onsite=True keeps only the blocks of a single atom (vertex='atomic');
+    supercell blocks); onsite=True keeps only the blocks of a single atom (vertex_projection='atomic');
     weights: (n, n) factors of the LP (1 inside the region, 1/2 on crossing bonds)."""
     g = H.geometry
     orbs = np.asarray(orbs, dtype=int); T = np.asarray(T, dtype=int)
@@ -500,7 +502,7 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
             D = (Hu - Hd).tocsr()
             DI, DJ = D[oI][:, oI], D[oJ][:, oJ]
             if vtx == "atomic":
-                DI, DJ = ojd.onsite_vertex(DI, atoms_I), ojd.onsite_vertex(DJ, atoms_J)
+                DI, DJ = ojd.atomic_vertex(DI, atoms_I), ojd.atomic_vertex(DJ, atoms_J)
             elif lp:
                 DI = sparse.csr_matrix(DI.multiply(WI))
                 DJ = sparse.csr_matrix(DJ.multiply(WJ))
@@ -557,7 +559,7 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
                             else:                          # R = 0: intra-region binding (comparison only)
                                 # (1/2) sum over pairs of DIFFERENT atoms a != b of the region (outer
                                 # orbital indices; the a = b terms are self-interaction, not pairs).
-                                # With vertex='atomic' this is exactly the sum of the atomistic J_ab
+                                # With vertex_projection='atomic' this is exactly the sum of the atomistic J_ab
                                 # of TB2J inside the region; with 'lp' the pairs of atomic LP vertices
                                 # (lp_orbital_contribution, exact atom-pair J_ab); 'block': G-index split.
                                 if lp:
@@ -617,7 +619,7 @@ def calculate_exchange_periodic(dev: PeriodicDevice, energies, contour_weights,
         kpoints=kp3, k_weights=kw, energies=z, contour_weights=w, weighted_kernel_kE=K,
         J_orb_meV=None if orb is None else 1000.0 * np.imag(orb), prefactor=p,
         orb_i=np.array(oI_out), orb_j=np.array(oJ_out), distance=dev.anchor_distance, P_meV=P,
-        weighted_P_kernel_kE=KP, vertex=vtx, support_i=oI.copy(), support_j=oJ.copy(),
+        weighted_P_kernel_kE=KP, vertex_projection=vtx, support_i=oI.copy(), support_j=oJ.copy(),
         weighted_class_kernel_kE=cls,
         class_names_i=None if cls is None else tuple(names_i),
         class_names_j=None if cls is None else tuple(names_j))
@@ -850,7 +852,7 @@ def tb2j_from_run(run, smearing_K=None, nz=None, output_path=None, compact=True)
     smearing_K : default = temperature of the run's contour; nz default: 200 below
           80 K, else 100 (Ozaki CFR; TB2J keeps bands up to E_F + 5.1 eV).
     Returns dict(tb2j=TB2JResult, J_tb2j=region J from TB2J (on-site vertex, meV),
-    J_openjij=run.J_meV, vertex=run's vertex, n_spins, smearing_K, nz).  With vertex='atomic'
+    J_openjij=run.J_meV, vertex=run's vertex, n_spins, smearing_K, nz).  With vertex_projection='atomic'
     in the run the two numbers agree up to TB2J's band window (G from the bands below
     E_F + 5.1 eV only: 0.5-0.6 % for the H-adatom ribbons) and the different contours; on the
     same bands they agree to 1e-6 (benchmark of 19 Nov 2026)."""
@@ -872,5 +874,5 @@ def tb2j_from_run(run, smearing_K=None, nz=None, output_path=None, compact=True)
                    output_path=output_path)
     sign = -1.0 if run.config.get("reference") == "AFM" else 1.0      # same convention as OpenJij
     return dict(tb2j=res, J_tb2j=sign * region_J(res, I, J), J_openjij=run.J_meV,
-                vertex=ojd.check_vertex(run.config.get("vertex", "full")), n_spins=len(mag), smearing_K=T, nz=nz)
+                vertex=ojd.check_vertex(run.config.get("vertex_projection") or run.config.get("vertex") or "block"), n_spins=len(mag), smearing_K=T, nz=nz)
 
