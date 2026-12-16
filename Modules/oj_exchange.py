@@ -1734,6 +1734,37 @@ DEFAULT_PREFACTOR = {m: -1.0 / (2 * np.pi) for m in METHODS}
 REFERENCE_METHODS = ("liechtenstein", "liechtenstein_sup", "rkky", "frozen", "frozen_sup")
 SINGLE_DEFECT_METHODS = ("rkky", "liechtenstein_sup", "frozen_sup")
 
+# Builder settings that input files (and run_exchange's builder_kwargs) may set; each goes only
+# to the builders that have it (the others ignore it). The electrode tiling (n_tile) is left
+# to the code on purpose: the smallest tiling with nsc <= 3.
+BUILDER_INPUT_KEYS = {
+    # defect detection in the DFT files
+    "group_cutoff": (("DFTDevice", "PeriodicDFT"),
+                     "heteroatoms closer than this (Ang) form one defect (default 3.0; e.g. 1.0 "
+                     "to keep the two B of a 2.84 Ang pair apart)"),
+    "adatom_group_cutoff": (("DFTDevice",), "adatoms whose hosts are closer than this (Ang) form "
+                                            "one defect (default: one defect per adatom)"),
+    "z_thresh": (("DFTDevice", "PeriodicDFT"), "out-of-plane height (Ang) that marks an adatom "
+                                               "(default 0.3)"),
+    # two-defect device: match to the pristine electrodes
+    "tol": (("DFTDevice",), "atom matching between device and pristine cells, Ang (default 0.1)"),
+    "align_tol": (("DFTDevice",), "rms of the on-site fit at each end, eV (default 0.2)"),
+    "max_offset_difference": (("DFTDevice",), "largest left/right difference of the end-cell "
+                                              "energy shifts, eV (default 0.01)"),
+    "ends_tol": (("DFTDevice",), "spin splitting / |dH| allowed in the end cells, eV (default 1e-3)"),
+    "overlap_tol": (("DFTDevice",), "|dS| allowed in the end cells (default 1e-4)"),
+    "ts_voltage_tol": (("DFTDevice",), "TranSIESTA bias treated as zero, V (default 1e-6)"),
+    # superposition of single-defect files
+    "embed_radius": (("SuperpositionDyson",), "radius (Ang) of the single-defect blocks placed "
+                                              "in the host"),
+    "align_radius": (("SuperpositionDyson",), "radius (Ang) of the on-site alignment of the "
+                                              "single-defect files"),
+    "align_warn": (("SuperpositionDyson",), "warn above this alignment rms, eV (default 0.01)"),
+}
+# placeholders of `folder` (filled per run)
+FOLDER_FIELDS = ("system_name", "method", "basis", "defect_i", "defect_j", "n_dist", "reference",
+                 "vertex_projection")
+
 _DEFAULT_REGION = {m: "disjoint" for m in METHODS}
 
 # Assignment rule of region='disjoint': single-defect builders 'dominant' (default) or
@@ -2169,6 +2200,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                       (DFT methods) DEVICE_FILES {'FM': template, 'AFM': template}
     cc_file         : TranSIESTA TSCCEQ contour file (its T is checked against the files)
     folder, results_name : output folder; default H_<system>_<basis>_<method>/Results_...
+                      folder may hold placeholders: {system_name}, {method}, {basis},
+                      {defect_i}, {defect_j}, {n_dist}, {reference}, {vertex_projection}
     N_imp, N_buffer : device layout of the single-defect builders (None: automatic)
     adatom_species, defect_type, Z : how the defects are found ('adatom' of any element,
                       or 'heteroatom' with Z); a defect may be a group of atoms
@@ -2277,7 +2310,9 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     fsm_correction  : remove the uniform spin splitting of SIESTA fixed-spin-moment files
                       (H_s -> H_s + (Ef_s - (Ef_up + Ef_dn)/2) S; default True)
     temperature_check, temperature_tol : contour T vs ElectronicTemperature of the files
-    builder_kwargs  : extra keyword arguments of the builder
+    builder_kwargs  : extra keyword arguments of the builder; the settings of
+                      BUILDER_INPUT_KEYS (group_cutoff, max_offset_difference, ...) go only to
+                      the builders that have them, and input files may set them as keys
 
     Returns ExchangeRun (ReferenceRuns for reference='both'; None on ranks > 0).
     """
@@ -2398,7 +2433,17 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
         say(f"{'Contour:':20s}{len(contour['En'])} energies, mu = {contour['mu']} eV, T = {contour['T']} K")
         if "PRISTINE_FILE" not in data:
             raise ValueError("The input file must define PRISTINE_FILE (pristine electrode)")
-        folder_ = Path(folder) if folder is not None else Path(f"H_{system_name}_{basis}_{method}")
+        if folder is not None:
+            fields = dict(system_name=system_name, method=method, basis=basis, defect_i=defect_i,
+                          defect_j=defect_j, n_dist=n_dist, reference=reference,
+                          vertex_projection=vertex)
+            try:
+                folder_ = Path(str(folder).format(**fields))
+            except (KeyError, IndexError, ValueError) as e:
+                raise ValueError(f"folder {folder!r}: unknown placeholder {e}; "
+                                 f"available: {', '.join('{' + f + '}' for f in FOLDER_FIELDS)}")
+        else:
+            folder_ = Path(f"H_{system_name}_{basis}_{method}")
         name_ = results_name or (_default_results_name(
             method, defect_i, defect_j, n_dist, downfold, region, radius, vertex_field, frozen_region)
             + ("_periodic" if periodic else "")
@@ -2450,7 +2495,9 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
             builder = PeriodicDFT(fm, basis=basis, defect_type=defect_type, species=adatom_species,
                                   Z=Z, region=region, weight=region_weight, w_min=region_wmin,
                                   mulliken_column=mulliken_column, kgrid=kgrid, vertex_projection=vertex,
-                                  verbose=verbose)
+                                  verbose=verbose,
+                                  **{k: v for k, v in (builder_kwargs or {}).items()
+                                     if "PeriodicDFT" in BUILDER_INPUT_KEYS.get(k, ((),))[0]})
             close_setup()
             obj = builder.build(build_method)
             H_0 = None
@@ -2488,7 +2535,8 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                 raise ValueError("The two-defect DFT devices only support region_assign='nearest'")
         else:
             extra["assign"] = region_assign or "dominant"
-            for k in ("group_cutoff", "adatom_group_cutoff"):   # two-defect file detection only
+        for k, (builders, _) in BUILDER_INPUT_KEYS.items():     # settings of other builders
+            if builder_name not in builders:
                 extra.pop(k, None)
         if builder_name == "SuperpositionDyson":
             builder = SuperpositionDyson(H_0, specs, n_dist, basis=basis, N_imp=N_imp,
@@ -2818,6 +2866,8 @@ def lambda_scan(lams=(0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0), method: str = "liecht
                                 **dict(kw, verbose=False))
     comm = kw.get("comm")
     runs = {1.0: one(1.0, mu, in_gap_check)}
+    if runs[1.0] is not None and runs[1.0].results_dir is not None:
+        folder = Path(runs[1.0].results_dir).parent        # placeholders of `folder` filled
     mu1 = runs[1.0].mu if runs[1.0] is not None else None
     if comm is not None:
         mu1 = comm.bcast(mu1, root=0)
@@ -2992,7 +3042,14 @@ def load_results(results_dir):
 #     downfold        true
 #     cc_file         ComplexContour/CC_40eV.TSCCEQ-Elec
 #
-# Every other key is a keyword of run_exchange (case-insensitive; '-' and '.' -> '_').
+#     folder          Results/{system_name}/{method}_{basis}
+#     group_cutoff    1.0
+#
+# Every other key is a keyword of run_exchange (case-insensitive; '-' and '.' -> '_'), or a
+# builder setting of BUILDER_INPUT_KEYS (group_cutoff, adatom_group_cutoff, z_thresh, tol,
+# align_tol, max_offset_difference, ends_tol, overlap_tol, ts_voltage_tol, embed_radius,
+# align_radius, align_warn), passed to the builders that have it. n_tile is not a key.
+# `folder` may hold the placeholders of FOLDER_FIELDS, filled per run.
 # Relative paths are taken from the folder of the input file. Comments: '#' or '!'.
 _PATH_KEYS = ("cc_file", "folder")
 
@@ -3090,11 +3147,11 @@ def read_input(path) -> dict:
                                                                  "defect_i", "defect_j", "n_dist", "comm"}
     canon = {a.lower(): a for a in allowed}                 # keys are case-insensitive (N_imp, Z)
     raw = {canon.get(k, k): v for k, v in raw.items()}
-    # defect-detection settings of the builders (passed through builder_kwargs):
-    #   group_cutoff         heteroatoms closer than this (Ang) form one defect (default 3.0;
-    #                        e.g. 1.0 to keep the two B of a 2.84 Ang pair as two defects)
-    #   adatom_group_cutoff  adatoms whose hosts are closer than this form one defect
-    for k in ("group_cutoff", "adatom_group_cutoff"):
+    # builder settings (BUILDER_INPUT_KEYS) are passed through builder_kwargs
+    if "n_tile" in raw:
+        raise ValueError(f"{path}: n_tile is not an input key: the electrode tiling is chosen by "
+                         "the code (smallest with nsc <= 3)")
+    for k in BUILDER_INPUT_KEYS:
         if k in raw:
             raw["builder_kwargs"] = dict(raw.get("builder_kwargs") or {}, **{k: float(raw.pop(k))})
     unknown = sorted(set(raw) - allowed)

@@ -14,26 +14,15 @@ or a periodic cell; Green's functions on the TranSIESTA complex contour.
 | `liechtenstein`, `periodic=True` | periodic two-defect DFT cell, k points | Delta of the cell | `PeriodicDFT` |
 | `frozen` / `frozen_sup` | as `liechtenstein` / `liechtenstein_sup` | rotation of region i or j | `DFTDevice` / `SuperpositionDyson` |
 
-The LKAG methods compute J from the magnetic force theorem (Liechtenstein et al., JMMM 67, 65
+The LKAG method computee J from the magnetic force theorem (Liechtenstein et al., JMMM 67, 65
 (1987)). The single-defect methods work on one assembled pair model: `liechtenstein_sup` is exact
 in the spin splitting (small angles, frozen fields); `rkky` is second order around the pristine
-ribbon (no chemical scattering) in the effective exchange field: the carbon splitting plus, for a
+ribbon (no chemical nor magnetic scattering) in the effective exchange field: the carbon splitting plus, for a
 folded adatom, Sigma_up - Sigma_dn, its s-d coupling (Schrieffer-Wolff; the textbook RKKY vertex;
 `downfold=True`, default; `downfold=False` keeps the carbon splitting only; see "Downfolding" below).
-`rkky_sup` (second order around the spin-averaged
-superposition) was removed on 10 Dec 2026: for a defect with an unpaired electron (H adatom, B
-substitution) the spin-averaged defect level lies at the file's own Fermi level, half filled, and
-the expansion around it is resonant (H0-H1, n 3: +567 meV at mu_f, +0.67 meV at the electrode E_F,
-against +2.4 meV from DFT). A folded-split reference, (Sigma_up + Sigma_dn)/2 of the adatom, was
-tested as a replacement: it removes the resonance only when the unpaired electron sits on the folded
-adatom orbital, not for H on a GNR (the moment is on the carbon zero mode) nor for heteroatoms
-(nothing is folded), so `rkky_sup` stays removed (tests in `tests/Fermi_level_tests.ipynb`). Where a
-weak-field expansion holds is shown by `run_exchange(method='lambda_scan', lams=...)` (every
-splitting scaled by lambda at a fixed spin-averaged Hamiltonian, J(lambda)/lambda^2 against lambda;
-`oj_plot.plot_lambda_scan`). Derivations, with the downfolded adatom vertices: `docs/derivations.pdf`
-(8 Dec 2026). The frozen methods compute the energy curve of a finite rotation E(phi) with the same
+p` stays removed (tests in `tests/Fermi_level_tests.ipynb`)
+The frozen methods compute the energy curve of a finite rotation E(phi) with the same
 reference (Lloyd's formula), which gives the bilinear J' and the biquadratic B of the pair.
-
 
 ## Code structure
 
@@ -47,7 +36,7 @@ reference (Lloyd's formula), which gives the bilinear J' and the biquadratic B o
 | `openjij_run.py` | command-line driver: `python Modules/openjij_run.py input.in` |
 | `Python_scripts/` | input files (`lkag_Hadatoms.in`, `defects_sup.in`, `frozen.in`, `periodic.in`) and the cluster scripts (`calc_Hadatom.py`, `calc_Hadatom_tb2j.py`, `calc_basis_Hadatoms.py`) |
 | `tutorials/` | 1 LKAG, 2 single-defect methods, 3 benchmark with TB2J, 4 frozen-potential energy, 6 chemical potential |
-| `tests/` | `Fermi_level_tests.ipynb` (contour end, in-gap check, lambda scan, electrodes, downfolding), `Merge_LP_tests.ipynb` (the merged code against the LP code of 8 Dec and the code of 10 Dec, plots) |
+
 
 ## Installation
 
@@ -89,6 +78,26 @@ Every key of an input file is a keyword of `run_exchange` (case-insensitive), pl
 `system_name`, `pristine_file`, the blocks `defect_files` / `device_files`, and `pairs`.
 Relative paths are taken from the folder of the input file.
 
+Builder settings are input keys too (`oj_exchange.BUILDER_INPUT_KEYS`); each goes only to the
+builders that have it, the others ignore it (from Python: `builder_kwargs=dict(...)`):
+
+| key | builder | meaning (default) |
+|---|---|---|
+| `group_cutoff` | DFTDevice, PeriodicDFT | heteroatoms closer than this (Å) form one defect (3.0; 1.0 keeps the 2.84 Å B pair apart) |
+| `adatom_group_cutoff` | DFTDevice | adatoms whose hosts are closer than this form one defect (none) |
+| `z_thresh` | DFTDevice, PeriodicDFT | out-of-plane height that marks an adatom (0.3 Å) |
+| `tol` | DFTDevice | atom matching between device and pristine cells (0.1 Å) |
+| `align_tol` | DFTDevice | rms of the on-site fit at each device end (0.2 eV) |
+| `max_offset_difference` | DFTDevice | largest left/right difference of the end-cell shifts (0.01 eV) |
+| `ends_tol`, `overlap_tol` | DFTDevice | spin splitting / dH (1e-3 eV) and dS (1e-4) allowed in the end cells |
+| `ts_voltage_tol` | DFTDevice | TranSIESTA bias treated as zero (1e-6 V) |
+| `embed_radius`, `align_radius`, `align_warn` | SuperpositionDyson | single-defect blocks: embedding and alignment radii (Å), alignment warning (0.01 eV) |
+
+The electrode tiling `n_tile` is not an input key: the code takes the smallest tiling with
+nsc <= 3. `folder` may hold placeholders, filled per run: `{system_name}`, `{method}`,
+`{basis}`, `{defect_i}`, `{defect_j}`, `{n_dist}`, `{reference}`, `{vertex_projection}`, e.g.
+`folder ../Results/{system_name}/{method}_{basis}`.
+
 ## Tutorials
 
 | notebook | what it shows | time (2 cores) |
@@ -100,13 +109,7 @@ Relative paths are taken from the folder of the input file.
 | `tutorials/6_chemical_potential.ipynb` | where the contour ends: device frame, own Fermi level, in-gap count, Fermi-level plots, boron model, TranSiesta files | 20 min |
 
 The tutorials read the repository's `DFT_Files/H_adatom` and `ComplexContour` folders and write to
-`tutorials/results/`. The tutorials are delivered without outputs (10 Dec 2026, after the merge of
-the Local Projection with the contour-end changes): run them once to fill them. Checks of the code:
-`tests/Fermi_level_tests.ipynb` and `tests/Merge_LP_tests.ipynb`. The studies of 5-8 Dec
-(`OpenJij_tests`, `Sigma_basis_tests`, `Vertex_chain_tests`, `LP_vertex_tests`,
-`Vertex_projection_tests`, in the LP package of 8 Dec) were run with the code of their date; they
-use names removed since (`PristineTiled`, `rkky_sup`, `vertex='full'/'onsite'`, `split`) and are
-records, not tests of this code.
+`tutorials/results/`. 
 
 ## Conventions
 
@@ -118,13 +121,12 @@ records, not tests of this code.
     every bond that crosses the region surface (Mulliken rule). The partition is complete
     (V_i + V_j + V_rest = X: a global rotation costs nothing) and additive (the LP of a region is the
     sum of the atomic LPs of its atoms, so J_ij = sum_{a in i, b in j} J_ab exactly). The vertex
-    lives on its support (region + one bond shell); the supports of i and j share the half i-j
+    lives on its support (region +  bond shell); the supports of i and j share the half i-j
     bonds, the regions themselves stay disjoint.
   - `'block'`: P_i X P_i only (the vertex of the code before 8 Dec); bonds crossing a surface rotate
     with no region. Within 0.5 % of `'lp'` with the default regions.
-  - `'atomic'`: atomic on-site blocks, as TB2J; drops the C-H bond field of an adatom (J -13 to
-    -28 %, sum rule broken by 70-2500 % for H adatoms), warns for adatoms; not available with folded
-    adatoms (their vertex Sigma_up - Sigma_dn is an inter-atomic term on the carbons).
+  - `'atomic'`: atomic on-site blocks, as TB2J; drops the C-H bond field of an adatom ,
+   warns for adatoms; not available with folded adatoms   (their vertex Sigma_up - Sigma_dn is an inter-atomic term on the carbons).
   The names used before 8 Dec (`'full'` = `'block'`, `'onsite'` = `'atomic'`) are refused. Every run
   prints the share of the region field on the bonds crossing the surfaces
   (`config['surface_share']`) and warns above 10 % (then J depends on where the regions end).
@@ -197,12 +199,7 @@ the exchange field the adatom adds to the carbons.
     own splitting is dropped (the adatom simply is not in G0). This is the right vertex when the
     moment sits on the carbons (H on graphene: the moment is the carbon zero mode, the H level is
     deep), and was the `rkky` of the code before 10 Dec.
-  For H on GNRs the two agree within 0.5 % (H0-H1, n 3, `pz+dpi+dz2[5]`: 1.2531 vs 1.2476 meV,
-  `vertex='block'`): the H orbital carries little of the moment (small Delta_A) and its
-  hybridised levels lie far from E_F, so Sigma_A^up - Sigma_A^dn is small. For an Anderson-like adatom with the moment on its own orbital (SSH chain,
-  `tests/Fermi_level_tests.ipynb`, section 12) only `downfold=True` follows `liechtenstein_sup`
-  (-0.637 against -0.559 meV; `downfold=False`: -0.085 meV). The difference between the two is a
-  direct measure of how much of the moment sits on the adatom.
+  `vertex='block'`)
 * Heteroatoms (B, N substitutions) are part of the carbon lattice: nothing is folded and `downfold`
   changes nothing.
 
@@ -240,10 +237,7 @@ adatoms. It is compared with the DFT state: the levels of the file(s) below thei
 (fixed-spin-moment files: one per spin), from the same inertia on (H_s - E S) at Gamma. No reference
 level may lie within `mu_margin` (default max(5 k_B T, 5 meV)) of mu. The report tells why a count
 fails: wrong contour end (passes at mu_f or at 0) or a basis that misplaces the in-gap levels (H
-adatoms: `pz` fails, `pz+dpi+sigma[3]` passes). Cost: one sparse LU per spin and energy (0.2 s for
-`pz`, about 6 s for `pz+dpi+sigma[3]` on H0-H1, n 3, where pivoting needs the dense LDL^H) plus the
-DFT count (about 3 s); the electrode bands about 5 s. The report is printed, stored in
-`run.fermi` and in `run_config.json` (`chemical_potential`, `mu_eV`).
+adatoms: `pz` fails, `pz+dpi+sigma[3]` passes). Cost: one sparse LU per spin and energy 
 
 Tools: `oj_device.reference_chemical_potential(obj, method, ...)` (the same check on any built
 device), `check_device_fermi_level(obj_or_run)` (levels of the file(s) between mu_f and mu) and
@@ -448,3 +442,9 @@ oj_periodic.cell_table(run)       # R, anchor distance, J_ij(R), J_ii(R), J_jj(R
   - Tutorials 1-4 and 6 updated to the defaults (delivered without outputs). Tests:
     `tests/Fermi_level_tests.ipynb` (sections 12-14 rewritten for `downfold`) and
     `tests/Merge_LP_tests.ipynb`.
+* 14 Dec: builder settings as input keys (`group_cutoff`, `adatom_group_cutoff`, `z_thresh`,
+  `tol`, `align_tol`, `max_offset_difference`, `ends_tol`, `overlap_tol`, `ts_voltage_tol`,
+  `embed_radius`, `align_radius`, `align_warn`; `BUILDER_INPUT_KEYS`), each passed only to the
+  builders that have it (also from `builder_kwargs`; `PeriodicDFT` now receives `group_cutoff`
+  and `z_thresh`). `n_tile` stays internal (refused in input files). `folder` accepts
+  placeholders (`FOLDER_FIELDS`); `lambda_scan` writes its summary in the filled folder.

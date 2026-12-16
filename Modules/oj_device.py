@@ -4431,6 +4431,76 @@ def negative_inertia(M, dense_max: int = 6000, pivot_rtol: float = 1e-12) -> int
         M = A.toarray()
     return _ldl_negative(M)
 
+def _fermi_spin_of(file) -> Tuple[float, float]:
+    """_fsm_fermi_spin without having read the Hamiltonian: the own Fermi level of each spin in
+    the frame read_hamiltonian returns ((0, 0), or +-(Ef_up - Ef_dn)/2 for a fixed spin moment
+    file when FSM_CORRECTION is on)."""
+    if str(file) in FSM_LOG:
+        return _fsm_fermi_spin(file)
+    ef = fixed_spin_fermi_levels(file) if FSM_CORRECTION else None
+    if ef is None or ef[0] == ef[1]:
+        return 0.0, 0.0
+    h = 0.5 * (float(ef[0]) - float(ef[1]))
+    return h, -h
+
+def find_eig_file(file) -> Optional[Path]:
+    """The SIESTA .EIG of a DFT file: <SystemLabel>.EIG next to it (SystemLabel from the fdf),
+    else <stem>.EIG, else the only *.EIG of the folder; None if there is none."""
+    p = Path(str(file)).expanduser().resolve()
+    labels = []
+    if p.suffix.lower() == ".fdf":
+        try:
+            labels.append(str(sisl.get_sile(str(p)).get("SystemLabel", "siesta")))
+        except Exception:
+            pass
+    labels.append(p.stem)
+    for lab in labels:
+        f = p.parent / f"{lab}.EIG"
+        if f.is_file():
+            return f
+    cands = sorted(p.parent.glob("*.EIG"))
+    return cands[0] if len(cands) == 1 else None
+
+def eig_file_levels(file, k_tol: float = 1e-6):
+    """Gamma eigenvalues of a DFT file from its SIESTA .EIG (the SCF eigenvalues, full basis), in
+    the frame of read_hamiltonian(file), per spin: E_frame = E_EIG - Ef_s + fermi_spin[s], with
+    Ef_s the Fermi level of spin s (two for a fixed spin moment run, from the SIESTA output;
+    else the .EIG header).
+    Returns (dict(up=array, dn=array, fermi_spin=(up, dn), path=Path, nk=int), None), or
+    (None, reason) when there is no usable .EIG (no file, no Gamma point, unreadable)."""
+    path = find_eig_file(file)
+    if path is None:
+        return None, "no .EIG file next to the DFT file"
+    try:
+        sile = sisl.get_sile(str(path))
+        ef = float(sile.read_fermi_level())
+        e = np.asarray(sile.read_data(), dtype=float) + ef     # sisl returns E - Ef: absolute
+    except Exception as err:                    # noqa: BLE001
+        return None, f"{path.name} not readable ({err})"
+    if e.ndim == 2:                             # (nk, nb): one spin
+        e = e[None]
+    nk = e.shape[1]
+    ik = 0
+    if nk > 1:                                  # find Gamma in the k list of the SCF
+        kp = path.with_suffix(".KP")
+        try:
+            kpts = np.asarray(sisl.get_sile(str(kp)).read_data()[0], dtype=float)
+        except Exception:
+            return None, f"{path.name}: {nk} k-points and no readable {kp.name} to locate Gamma"
+        g = np.flatnonzero(np.linalg.norm(kpts, axis=1) < k_tol)
+        if kpts.shape[0] != nk or not len(g):
+            return None, f"{path.name}: Gamma is not among the {nk} k-points of {kp.name}"
+        ik = int(g[0])
+    fs = _fermi_spin_of(file)
+    ef_fsm = fixed_spin_fermi_levels(file) if FSM_CORRECTION else None
+    ef_s = (ef, ef) if ef_fsm is None or ef_fsm[0] == ef_fsm[1] else (float(ef_fsm[0]),
+                                                                      float(ef_fsm[1]))
+    lv = {}
+    for s, name in ((0, "up"), (1, "dn")):
+        es = e[min(s, e.shape[0] - 1), ik]
+        lv[name] = np.sort(es - ef_s[s] + fs[s])
+    return dict(lv, fermi_spin=fs, path=path, nk=nk), None
+
 def count_file_levels(H, spin, lo: float, hi: float, k=(0, 0, 0)) -> int:
     """Eigenvalues of (H_s(k), S(k)) of a (periodic) DFT Hamiltonian in (lo, hi), exact:
     n_-(H - hi S) - n_-(H - lo S). spin: 0/1 (polarized) or None."""
@@ -4590,6 +4660,8 @@ class FermiReport:
                    if abs(fs[0]) > 1e-9 else "")
             lines.append(f"{('Own E_F ' + f['label'] + ':'):20s}shift {f['shift']:+.4f} - pristine_shift "
                          f"{self.pristine_shift:+.4f} = mu_f {f['mu_f']:+.4f} eV{fsm}")
+            if f.get("dft_levels"):
+                lines.append(f"{'':20s}DFT levels of {f['label']}: {f['dft_levels']}")
         src = {"file": "own Fermi level of the DFT file(s)",
                "electrode": "electrode Fermi level",
                "electrode (metallic)": "electrode Fermi level (metallic electrodes: reservoir)",
@@ -4777,15 +4849,27 @@ def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
                 lo_dev = el_ref["vbm"] + edge_margin
                 per_file = []
                 for f in files:
-                    Hf = read_hamiltonian(f["file"])
-                    fs = _fsm_fermi_spin(f["file"])
+                    lo_f = lo_dev - f["mu_f"]
+                    eig, why = eig_file_levels(f["file"])
+                    if eig is not None:           # SCF eigenvalues at Gamma (.EIG)
+                        fs = eig["fermi_spin"]
+                        n_sp = [int(np.count_nonzero((ev > lo_f) & (ev < fs[s])))
+                                if fs[s] > lo_f else 0
+                                for s, ev in ((0, eig["up"]), (1, eig["dn"]))]
+                        f["dft_levels"] = f"{eig['path'].name} (Gamma)"
+                    else:                         # eigenvalues of H at Gamma between the edges
+                        msg = (f"DFT count {f['label']}: {why}; counting the eigenvalues of the "
+                               "file's Hamiltonian at Gamma instead")
+                        notes.append(msg)
+                        if verbose:
+                            print(msg, flush=True)
+                        Hf = read_hamiltonian(f["file"])
+                        fs = _fsm_fermi_spin(f["file"])
+                        pol = Hf.spin.is_polarized
+                        n_sp = [count_file_levels(Hf, s if pol else None, lo_f, fs[s])
+                                if fs[s] > lo_f else 0 for s in (0, 1)]
+                        f["dft_levels"] = "Hamiltonian at Gamma"
                     f["fermi_spin"] = fs
-                    pol = Hf.spin.is_polarized
-                    n_sp = []
-                    for s in (0, 1):
-                        lo_f = lo_dev - f["mu_f"]
-                        n_sp.append(count_file_levels(Hf, s if pol else None, lo_f, fs[s])
-                                    if fs[s] > lo_f else 0)
                     f["in_gap_below_E_F"] = tuple(n_sp)
                     per_file.append(n_sp)
                 for ch, key in ((0, "up"), (1, "dn"), ("nm", "nm")):
@@ -4846,8 +4930,16 @@ def fermi_levels(obj, window: float = 1.0, k=(0, 0, 0), pristine_shift: Optional
     ps = float(fermi.get("pristine_shift", 0.0)) if pristine_shift is None else float(pristine_shift)
     out = {}
     for f in fermi.get("files", []):
-        Hf = read_hamiltonian(f["file"])
         mu_f = float(f["shift"]) - ps
+        if not np.any(np.asarray(k, dtype=float)):      # Gamma: the SCF eigenvalues (.EIG)
+            eig, why = eig_file_levels(f["file"])
+            if eig is not None:
+                lv = {n: eig[n][(eig[n] > -window) & (eig[n] < window)] + mu_f for n in ("up", "dn")}
+                out[f["label"]] = dict(up=lv["up"], dn=lv["dn"], mu_f=mu_f,
+                                       fermi_spin=eig["fermi_spin"], source=eig["path"].name)
+                continue
+            print(f"Fermi levels {f['label']}: {why}; diagonalising the file's Hamiltonian at Gamma")
+        Hf = read_hamiltonian(f["file"])
         kv = np.asarray(k, dtype=float)
         Sk = Hf.Sk(k=kv, format="csr")
         lv = {}
@@ -4867,7 +4959,8 @@ def fermi_levels(obj, window: float = 1.0, k=(0, 0, 0), pristine_shift: Optional
                     kk *= 2
                 e = e[(e > -window) & (e < window)]
             lv[name] = np.sort(np.real(e)) + mu_f
-        out[f["label"]] = dict(up=lv["up"], dn=lv["dn"], mu_f=mu_f, fermi_spin=_fsm_fermi_spin(f["file"]))
+        out[f["label"]] = dict(up=lv["up"], dn=lv["dn"], mu_f=mu_f, fermi_spin=_fsm_fermi_spin(f["file"]),
+                               source="Hamiltonian at Gamma")
     return out
 
 def check_device_fermi_level(obj, mu: Optional[float] = None, window: float = 1.0,

@@ -1,6 +1,9 @@
 # OpenJij input: two-defect LKAG (liechtenstein) on the DFT FM and AFM devices
 
-system_name     2B-7AGNR    
+system_name     1B2-7AGNR    
+
+################Files#####################
+
 pristine_file   /home/Magnetic_Interactions/Boron_heteroatoms/7AGNR/Siesta/siesta.fdf  
 
 # for the 2B-7AGNR
@@ -15,25 +18,40 @@ pristine_file   /home/Magnetic_Interactions/Boron_heteroatoms/7AGNR/Siesta/siest
   AFM  /home/cluster_mount/J_GNRs/Boron_Systems/1B-1B-7AGNR/{defect_i}/n{n_dist}/{defect_j}/AFM/siesta_afm.fdf
 %endblock device_files
 
-cc_file         ../ComplexContour/CC_40eV.TSCCEQ-Elec
-method            lkag
-defect_type       heteroatom      
-Z                 5   
-group_cutoff      0.1                         
-pairs             B1-B2
-n_dist            0 
-pairs             B1-B1 B2-B2                 
-n_dist            2 3 4 5                                                      
-basis             pz+dpi
-vertex_projection lp       
-mu                auto      
-in_gap_check      error    
-region            disjoint
-region_wmin       1e-4                              
-longitudinal      true                              
-folder            ../Results/BoronHeteroatoms/LKAG/
-lead_eta          1e-5      
-reference         both 
-self_energy_mode  compute
-orbital_resolved  true
-write_results     true 
+cc_file               ../ComplexContour/CC_40eV.TSCCEQ-Elec
+
+################Calc#####################
+method                lkag
+basis                 pz+dpi 
+################Region#####################
+region                disjoint
+region_assign         nearest
+region_wmin           1e-4     
+vertex_projection     lp
+################Defect#####################
+defect_type           heteroatom      
+Z                     5   
+group_cutoff          0.1                         
+################ for 2B-7AGNR #############
+#pairs                B1-B2
+#n_dist               0 
+################ for 1B2-7AGNR ############
+#pairs                 B1-B1 B2-B2                 
+#n_dist                2 3 4 5  
+#pairs                 B1-B2                 
+#n_dist                0 1 2 3 4 5 
+pairs                 B2-B1                 
+n_dist                4 5 6 
+################Electrodes#################                  
+mu                    auto      
+in_gap_check          error    
+lead_eta              1e-5  
+max_offset_difference 0.1    
+################Results####################          
+longitudinal          true                              
+reference             both 
+self_energy_mode      compute
+orbital_resolved      true
+write_results         true 
+folder                ../Results/BoronHeteroatoms/LKAG/{system_name}
+
