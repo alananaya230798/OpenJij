@@ -4324,7 +4324,7 @@ class DFTDevice(_BuilderPlotMixin):
 #             periodic files), and (mu - mu_margin, mu + mu_margin), which must hold no level.
 # Results of the pruned basis that misplace the in-gap levels (pz, pz+dpi for H adatoms) fail
 # the check at mu_f; a wrong contour end fails it only at that end (the report tells which).
-CHEMICAL_POTENTIAL_MODES = ("auto", "electrode", "file")
+CHEMICAL_POTENTIAL_MODES = ("auto", "electrode", "file", "count")
 CHECK_MODES = ("warn", "error", "off")
 KB_EV = 8.617333262e-5
 
@@ -4667,6 +4667,7 @@ class FermiReport:
                "electrode (metallic)": "electrode Fermi level (metallic electrodes: reservoir)",
                "transiesta": "TranSiesta chemical potential (0 V)",
                "manual": "given", "periodic": "own Fermi level of the periodic cell",
+               "count": "DFT occupation of the in-gap levels in both spins (mu='count')",
                "electrode (no file data)": "electrode Fermi level (no Fermi data in this build)"}
         lines.append(f"{'Contour end:':20s}mu = {self.mu:+.4f} eV, {src.get(self.source, self.source)}"
                      f"; contour energies E -> E + mu")
@@ -4704,6 +4705,54 @@ def _combined_expected(files, per_file, channel):
         out += n[s] if sign > 0 else n[1 - s]
     return out
 
+def _count_mu(counter, expected: Dict, E_lo: float, E_hi: float, margin: float,
+              tol: float = 1e-3):
+    """Contour end that gives the reference the DFT occupation (mu='count').
+
+    For each spin channel ch the number of reference levels N_ch(E) in (E_lo, E) is a staircase
+    (exact inertia count, counter.count); the energies with N_ch(E) = n_ch (the DFT number of
+    filled in-gap levels) form [e_(n), e_(n+1)), the n-th and (n+1)-th level (E_lo for n = 0,
+    E_hi when there is no (n+1)-th level), located by bisection to `tol`. mu is the middle of
+    the overlap of all channels shrunk by `margin` (no level within margin of mu).
+    Returns (mu, info, None) or (None, info, reason)."""
+    info = dict(channels={}, E_lo=E_lo, E_hi=E_hi, margin=margin)
+    names = {0: "up", 1: "dn", "nm": "nm"}
+
+    def edge(ch, k):
+        """Smallest E (to tol) with N_ch(E) >= k."""
+        a, b = E_lo, E_hi
+        while b - a > tol:
+            m = 0.5 * (a + b)
+            if counter.count(E_lo, m, ch) >= k:
+                b = m
+            else:
+                a = m
+        return b
+
+    for ch, n in expected.items():
+        ntot = counter.count(E_lo, E_hi, ch)
+        key = names.get(ch, str(ch))
+        if n > ntot:
+            info["channels"][key] = dict(n=n, lo=None, hi=None, levels=ntot)
+            return None, info, (f"channel {key}: the DFT state holds {n} filled in-gap level(s), "
+                                f"the superposed reference has only {ntot} in the whole gap")
+        lo = E_lo if n == 0 else edge(ch, n)
+        hi = E_hi if n + 1 > ntot else edge(ch, n + 1)
+        info["channels"][key] = dict(n=n, lo=lo, hi=hi, levels=ntot)
+    # margin + tol: the edges are known to tol only
+    lo = max(c["lo"] for c in info["channels"].values()) + margin + tol
+    hi = min(c["hi"] for c in info["channels"].values()) - margin - tol
+    info.update(lo=lo, hi=hi)
+    if lo >= hi:
+        txt = ", ".join(f"{k} needs E in [{c['lo']:+.4f}, {c['hi']:+.4f})"
+                        for k, c in info["channels"].items())
+        return None, info, (f"no single contour end gives the DFT occupation in all channels "
+                            f"({txt}; margin {1000 * margin:.1f} meV): the superposition orders "
+                            "the in-gap levels differently from the DFT state")
+    mu = 0.5 * (lo + hi)
+    info["mu"] = mu
+    return mu, info, None
+
 def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
                                  pristine_shift: Optional[float] = None,
                                  contour_T: Optional[float] = None, mu_tol: float = 0.05,
@@ -4718,8 +4767,10 @@ def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
     mu         : 'auto' (default: own Fermi level of the file(s) with gapped electrodes; the
                  electrode Fermi level with metallic electrodes; the TranSiesta chemical
                  potential for a TranSiesta file), 'electrode' (0, the behaviour before 9 Dec
-                 2026), 'file' (own Fermi level whatever the electrodes) or a float (eV, device
-                 frame).
+                 2026), 'file' (own Fermi level whatever the electrodes), 'count' (superposition
+                 only: the middle of the energies where the reference holds the DFT number of
+                 filled in-gap levels in both spins, mu_margin from every level; _count_mu) or a
+                 float (eV, device frame).
     H0_full    : full DFT pristine electrode (prune_ham's second output): band edges of the
                  window of the expected count; None -> the pruned electrode's edges.
     pristine_shift : band-alignment shift of H0 (prune_ham's third output); None -> the value
@@ -4771,13 +4822,79 @@ def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
     if len(files) > 1:
         spread = max(f["mu_f"] for f in files) - min(f["mu_f"] for f in files)
         if spread > mu_tol:
-            problems.append(f"the own Fermi levels of the single-defect files differ by "
+            (notes if requested == "count" else problems).append(
+                            f"the own Fermi levels of the single-defect files differ by "
                             f"{1000 * spread:.1f} meV (> mu_tol {1000 * mu_tol:.0f} meV): "
                             + ", ".join(f"{f['label']} {f['mu_f']:+.4f}" for f in files)
                             + " eV; the superposition holds no common Fermi level")
 
+    dft_cache = {}
+
+    def expected_counts():
+        """Filled in-gap levels of each DFT file per spin, below its own Fermi level (cached)."""
+        if "per_file" in dft_cache:
+            return dft_cache["per_file"]
+        t0 = time.perf_counter()
+        lo_dev = el_ref["vbm"] + edge_margin
+        per_file = []
+        for f in files:
+            lo_f = lo_dev - f["mu_f"]
+            eig, why = eig_file_levels(f["file"])
+            if eig is not None:           # SCF eigenvalues at Gamma (.EIG)
+                fs = eig["fermi_spin"]
+                n_sp = [int(np.count_nonzero((ev > lo_f) & (ev < fs[s])))
+                        if fs[s] > lo_f else 0
+                        for s, ev in ((0, eig["up"]), (1, eig["dn"]))]
+                f["dft_levels"] = f"{eig['path'].name} (Gamma)"
+            else:                         # eigenvalues of H at Gamma between the edges
+                msg = (f"DFT count {f['label']}: {why}; counting the eigenvalues of the "
+                       "file's Hamiltonian at Gamma instead")
+                notes.append(msg)
+                if verbose:
+                    print(msg, flush=True)
+                Hf = read_hamiltonian(f["file"])
+                fs = _fsm_fermi_spin(f["file"])
+                pol = Hf.spin.is_polarized
+                n_sp = [count_file_levels(Hf, s if pol else None, lo_f, fs[s])
+                        if fs[s] > lo_f else 0 for s in (0, 1)]
+                f["dft_levels"] = "Hamiltonian at Gamma"
+            f["fermi_spin"] = fs
+            f["in_gap_below_E_F"] = tuple(n_sp)
+            per_file.append(n_sp)
+        seconds["DFT count"] = time.perf_counter() - t0
+        dft_cache["per_file"] = per_file
+        return per_file
+
     # -- contour end --------------------------------------------------------------
-    if requested not in CHEMICAL_POTENTIAL_MODES:
+    count_info = None
+    if requested == "count":
+        if method != "liechtenstein_sup":
+            raise ValueError("mu='count' is for the superposition methods only (liechtenstein_sup, "
+                             "frozen_sup, lambda_scan)")
+        if el["metallic"]:
+            raise ValueError("mu='count': metallic electrodes fix the Fermi level; nothing to count")
+        if not files:
+            raise ValueError("mu='count': this build stores no DFT file data (rebuild)")
+        t0 = time.perf_counter()
+        counter = _ReferenceCounter(obj, method, axis=axis, lead_eta=lead_eta)
+        expected = {ch: int(round(_combined_expected(files, expected_counts(), ch)))
+                    for ch in counter.spins}
+        mu_ref, count_info, why = _count_mu(counter, expected, el["vbm"] + edge_margin,
+                                            el["cbm"] - edge_margin, w)
+        seconds["mu count"] = time.perf_counter() - t0
+        source = "count"
+        if mu_ref is None:
+            problems.append(f"mu='count': {why}")
+            mu_ref = mu_f if mu_f is not None else 0.0
+            notes.append(f"mu='count' failed: the checks below use mu_f = {mu_ref:+.4f} eV")
+        else:
+            notes.append("mu='count': " + "; ".join(
+                f"{k} holds {v['n']} filled in-gap level(s) for E in [{v['lo']:+.4f}, {v['hi']:+.4f})"
+                for k, v in count_info["channels"].items())
+                + f"; overlap -+{1000 * w:.1f} meV: ({count_info['lo']:+.4f}, {count_info['hi']:+.4f})"
+                + f"; mu = {mu_ref:+.4f} eV"
+                + (f", mu - mu_f = {1000 * (mu_ref - mu_f):+.1f} meV" if mu_f is not None else ""))
+    elif requested not in CHEMICAL_POTENTIAL_MODES:
         mu_ref, source = float(mu), "manual"
     elif requested == "electrode":
         mu_ref, source = 0.0, "electrode"
@@ -4828,6 +4945,8 @@ def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
     else:
         E_lo = el["vbm"] + edge_margin
         window = dict(E_lo=E_lo, margin=w, edge_margin=edge_margin)
+        if count_info is not None:
+            window["count"] = count_info
         if mu_ref - w <= E_lo:
             problems.append(f"mu = {mu_ref:+.4f} eV lies within edge_margin of the valence band "
                             f"({el['vbm']:+.4f} eV): no reliable count")
@@ -4845,37 +4964,10 @@ def reference_chemical_potential(obj, method: str, mu="auto", H0_full=None,
             seconds["reference count"] = time.perf_counter() - t0
             # expected: the DFT state(s)
             if files and source != "transiesta":
-                t0 = time.perf_counter()
-                lo_dev = el_ref["vbm"] + edge_margin
-                per_file = []
-                for f in files:
-                    lo_f = lo_dev - f["mu_f"]
-                    eig, why = eig_file_levels(f["file"])
-                    if eig is not None:           # SCF eigenvalues at Gamma (.EIG)
-                        fs = eig["fermi_spin"]
-                        n_sp = [int(np.count_nonzero((ev > lo_f) & (ev < fs[s])))
-                                if fs[s] > lo_f else 0
-                                for s, ev in ((0, eig["up"]), (1, eig["dn"]))]
-                        f["dft_levels"] = f"{eig['path'].name} (Gamma)"
-                    else:                         # eigenvalues of H at Gamma between the edges
-                        msg = (f"DFT count {f['label']}: {why}; counting the eigenvalues of the "
-                               "file's Hamiltonian at Gamma instead")
-                        notes.append(msg)
-                        if verbose:
-                            print(msg, flush=True)
-                        Hf = read_hamiltonian(f["file"])
-                        fs = _fsm_fermi_spin(f["file"])
-                        pol = Hf.spin.is_polarized
-                        n_sp = [count_file_levels(Hf, s if pol else None, lo_f, fs[s])
-                                if fs[s] > lo_f else 0 for s in (0, 1)]
-                        f["dft_levels"] = "Hamiltonian at Gamma"
-                    f["fermi_spin"] = fs
-                    f["in_gap_below_E_F"] = tuple(n_sp)
-                    per_file.append(n_sp)
+                per_file = expected_counts()
                 for ch, key in ((0, "up"), (1, "dn"), ("nm", "nm")):
                     if key in counts:
                         counts[key]["expected"] = _combined_expected(files, per_file, ch)
-                seconds["DFT count"] = time.perf_counter() - t0
             elif source == "transiesta":
                 notes.append("TranSiesta file: the reference IS the DFT state (no expected count)")
             # verdicts

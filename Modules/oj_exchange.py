@@ -2290,7 +2290,14 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
                           Fermi level (0) when they are metallic (warning if |mu_f| > mu_tol);
                           0 for a TranSiesta file at 0 V (its chemical potential).
                       'electrode' -> 0 (the behaviour before 9 Dec 2026), 'file' -> mu_f
-                      always, or a float (eV). rkky (pristine G0, no in-gap state) does not
+                      always, or a float (eV).
+                      'count' (liechtenstein_sup, frozen_sup, lambda_scan only) -> the middle
+                          of the energies where the superposed reference holds, in each spin,
+                          the DFT number of filled in-gap levels (the single-defect files'),
+                          at least mu_margin from every level: the DFT occupation when the
+                          superposition shifts the levels across mu_f (close pairs: bonding /
+                          antibonding). Stops if no single mu gives it in both spins.
+                      rkky (pristine G0, no in-gap state) does not
                       depend on mu inside the gap; periodic=True ends at the cell's own E_F.
     mu_tol          : tolerance (eV) of the Fermi-level checks above (default 0.05)
     in_gap_check    : count of the in-gap levels of the reference below mu (exact, Sylvester
@@ -2333,6 +2340,10 @@ def run_exchange(method: str, basis: str = "pz", n_dist: int = 2,
     method = canonical_method(method)
     if method not in METHODS:
         raise ValueError(f"Unknown method '{method}'. Use one of {tuple(METHODS)}")
+    if str(mu).lower() == "count" and method not in ("liechtenstein_sup", "frozen_sup", "lambda_scan"):
+        raise ValueError("mu='count' is for the superposition methods only (liechtenstein_sup, "
+                         "frozen_sup, lambda_scan): the two-defect DFT file has its own Fermi "
+                         "level ('auto')")
     reference = str(reference).upper() if str(reference).lower() != "both" else "both"
     if reference not in ("FM", "AFM", "AUTO", "both"):
         raise ValueError("reference must be 'FM', 'AFM', 'both' or 'auto'")
