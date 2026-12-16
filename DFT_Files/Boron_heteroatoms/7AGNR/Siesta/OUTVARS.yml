@@ -1,0 +1,44 @@
+%YAML 1.2
+---
+
+siesta:
+  version: "5.2.0"
+  arch: "x86_64"
+  compiler: "GNU-12.2.0"
+  fflags: "-O2 -ftree-vectorize -march=native -mno-recip -fallow-argument-mismatch -O3 -march=native"
+  fppflags: "<not-set>"
+  libs: "<not-set>"
+  build: "mpi"
+  openmp: "no"
+  gemm3m: "no"
+  netcdf: "yes"
+  netcdf4: "yes"
+  netcdf4_mpi: "yes"
+  metis: "no"
+  chess: "no"
+  elpa: "yes"
+  flook: "yes"
+  pexsi: "no"
+
+energies:
+  Ebs:          -0.62372962E+02
+  Eions:           0.26722779E+03
+  Ena:           0.56820975E+02
+  Ekin:           0.10770712E+03
+  Enl:          -0.11169149E+02
+  Eso:           0.00000000E+00
+  Edftu:           0.00000000E+00
+  DEna:           0.14323700E+01
+  DUscf:           0.18823223E+00
+  DUext:           0.00000000E+00
+  Exc:          -0.58451113E+02
+  Ecorrec:           0.00000000E+00
+  Emadel:           0.00000000E+00
+  Emeta:           0.00000000E+00
+  Emolmec:           0.00000000E+00
+  Ekinion:           0.00000000E+00
+  Eharris:          -0.17069936E+03
+  Etot:          -0.17069936E+03
+  FreeEng:          -0.17069936E+03
+
+...

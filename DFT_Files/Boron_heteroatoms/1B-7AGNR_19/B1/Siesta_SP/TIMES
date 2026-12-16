@@ -1,0 +1,88 @@
+
+timer: Number of nodes = 12
+timer: Busiest calculating node was node = 7
+timer: Times refer to node = 7
+timer: Total elapsed wall-clock time (sec) =     5364.002
+timer: CPU times (sec):
+Calc: Sum, Avge, myNode, Avg/Max =   64302.085    5358.507    5361.674   0.999
+Comm: Sum, Avge, myNode, Avg/Max =       0.000       0.000       0.000     NaN
+Tot:  Sum, Avge, myNode, Avg/Max =   64302.085    5358.507    5361.674   0.999
+Program times printed if >  0.000E+00 of total
+
+Program            Calls     Prg.com  Prg.com     Prg.tot  Prg.tot Nod.avg
+                                     /Tot.com             /Tot.tot/Nod.max
+siesta                 1       0.000   0.0000    5361.674   1.0000   0.999
+Setup                  1       0.000   0.0000       0.444   0.0001   0.984
+bands                  1       0.000   0.0000       0.000   0.0000   0.948
+KSV_init               1       0.000   0.0000       0.000   0.0000   0.926
+IterGeom               1       0.000   0.0000    5116.494   0.9543   1.000
+geom_init              1       0.000   0.0000      61.551   0.0115   1.000
+state_init             1       0.000   0.0000       0.591   0.0001   0.980
+hsparse                1       0.000   0.0000       0.016   0.0000   0.918
+overlap                1       0.000   0.0000       0.275   0.0001   0.410
+Setup_H0               1       0.000   0.0000      30.022   0.0056   0.997
+naefs                  2       0.000   0.0000       0.009   0.0000   0.851
+dnaefs                 2       0.000   0.0000       0.005   0.0000   0.817
+MolMec                 2       0.000   0.0000       0.000   0.0000   0.447
+kinefsm                2       0.000   0.0000       0.295   0.0001   0.445
+nlefsm                 2       0.000   0.0000       2.573   0.0005   0.645
+DHSCF_Init             1       0.000   0.0000      27.451   0.0051   0.970
+DHSCF1                 1       0.000   0.0000       0.294   0.0001   0.992
+InitMesh               1       0.000   0.0000       0.292   0.0001   0.992
+INITMESH               3       0.000   0.0000       0.314   0.0001   0.690
+DHSCF2                 1       0.000   0.0000      27.156   0.0051   0.970
+REMESH                 1       0.000   0.0000       2.116   0.0004   0.772
+BuildDISTR             2       0.000   0.0000       0.313   0.0001   0.690
+meshCom-Ca             3       0.000   0.0000       0.000   0.0000   0.808
+REORD                 14       0.000   0.0000       1.799   0.0003   0.948
+PHION                  1       0.000   0.0000       4.531   0.0008   0.862
+dscfComm               1       0.000   0.0000       1.220   0.0002   0.656
+COMM_BSC             514       0.000   0.0000     206.958   0.0386   0.867
+POISON                65       0.000   0.0000     979.882   0.1828   0.999
+fft                  130       0.000   0.0000     942.807   0.1758   0.986
+setup_H               62       0.000   0.0000    1904.757   0.3553   1.000
+DHSCF                 64       0.000   0.0000    2025.993   0.3779   0.998
+DHSCF3                64       0.000   0.0000    2003.012   0.3736   0.999
+rhoofd                64       0.000   0.0000     192.552   0.0359   0.926
+OtoM                  65       0.000   0.0000       8.488   0.0016   0.697
+XC                    64       0.000   0.0000     364.188   0.0679   0.985
+GXC-CellXC            64       0.000   0.0000     252.323   0.0471   0.932
+gridxc@cellXC         64       0.000   0.0000     252.322   0.0471   0.932
+vmat                  63       0.000   0.0000     194.268   0.0362   0.950
+MtoO                  63       0.000   0.0000      30.207   0.0056   0.589
+IterSCF               61       0.000   0.0000    4997.744   0.9321   1.000
+compute_dm            61       0.000   0.0000    3121.411   0.5822   1.000
+diagon                61       0.000   0.0000    3112.818   0.5806   1.000
+c-eigval             488       0.000   0.0000    1411.871   0.2633   1.000
+c-buildHS            488       0.000   0.0000       1.754   0.0003   0.886
+cdiag               1028       0.000   0.0000    3051.848   0.5692   0.999
+cdiag1              1028       0.000   0.0000     148.795   0.0278   0.984
+cdiag2              1028       0.000   0.0000     399.387   0.0745   0.996
+cdiag3              1028       0.000   0.0000    2403.572   0.4483   0.998
+c-eigvec             488       0.000   0.0000    1473.014   0.2747   0.999
+cdiag4               540       0.000   0.0000      57.944   0.0108   0.977
+c-buildD             488       0.000   0.0000     227.529   0.0424   0.997
+MIXER                 60       0.000   0.0000       0.487   0.0001   0.950
+PostSCF                1       0.000   0.0000      57.136   0.0107   0.999
+FINAL_HF               1       0.000   0.0000      57.136   0.0107   0.999
+DHSCF4                 1       0.000   0.0000      22.980   0.0043   0.930
+dfscf                  1       0.000   0.0000      16.630   0.0031   0.912
+overfsm                1       0.000   0.0000       0.026   0.0000   0.863
+writeHSX               1       0.000   0.0000       0.040   0.0000   0.779
+state_analysis         1       0.000   0.0000       0.003   0.0000   0.183
+Analysis               1       0.000   0.0000     244.711   0.0456   0.993
+pdos                   1       0.000   0.0000     173.067   0.0323   0.991
+optical                1       0.000   0.0000       0.000   0.0000   0.500
+MPI total              0       0.000   1.0000       0.000   0.0000
+
+Definitions:
+Program: Name of a time-profiled routine (or code section)
+Calls:   Number of profiled calls to a program
+Prg.com: CPU time in communications in one program in one node
+Tot.com: CPU time in communications in all progs. in one node
+Prg.tot: total CPU time in one program in one node
+Tot.tot: total CPU time in all programs in one node
+Nod.avg: average calculation time in one program across nodes
+Nod.max: maximum calculation time in one program across nodes
+Calculation time: CPU time excluding communications
+ 

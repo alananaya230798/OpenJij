@@ -1,0 +1,87 @@
+=================================
+Job ID: 30723779
+Node: n-62-12-66
+MPI tasks: 12
+Started: Fri Dec 11 13:25:02 CET 2026
+=================================
+/dtu/sw/dcc/Alma92/2023-aug/XeonGold6226R/gnu/12.3.0/siesta/5.2.2/bin/siesta
+Finished: Fri Dec 11 14:40:02 CET 2026
+
+------------------------------------------------------------
+Sender: LSF System <lsfadmin@hpc.dtu.dk>
+Subject: Job 30723779: <B_siesta> in cluster <dcc> Done
+
+Job <B_siesta> was submitted from host <gbarlogin1> by user <alemor> in cluster <dcc> at Fri Dec 11 10:01:01 2026
+Job was executed on host(s) <12*n-62-12-66>, in queue <hpc>, as user <alemor> in cluster <dcc> at Fri Dec 11 13:25:00 2026
+</zhome/3b/7/209984> was used as the home directory.
+</zhome/3b/7/209984/DATA/J_GNRs/Boron_Systems/1B-7AGNR_19/B2/Siesta_SP> was used as the working directory.
+Started at Fri Dec 11 13:25:00 2026
+Terminated at Fri Dec 11 14:40:02 2026
+Results reported at Fri Dec 11 14:40:02 2026
+
+Your job looked like:
+
+------------------------------------------------------------
+# LSBATCH: User input
+#!/bin/bash
+#BSUB -q hpc
+#BSUB -J B_siesta
+#BSUB -W 6:00
+#BSUB -n 12
+#BSUB -R "span[hosts=1]"
+#BSUB -R "rusage[mem=12GB]"
+#BSUB -M 12GB
+#BSUB -o siesta_%J.out
+#BSUB -e siesta_%J.err
+#BSUB -u alemor@dtu.dk
+
+# Load SIESTA
+source /dtu/sw/dcc/dcc-sw.bash
+module load siesta/5.2.2
+
+# Avoid oversubscription
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export BLIS_NUM_THREADS=1
+
+echo "================================="
+echo "Job ID: $LSB_JOBID"
+echo "Node: $(hostname)"
+echo "MPI tasks: $LSB_DJOB_NUMPROC"
+echo "Started: $(date)"
+echo "================================="
+
+# Check SIESTA executable
+which siesta || exit 1
+
+# Run geometry optimization
+mpirun -np "$LSB_DJOB_NUMPROC" siesta < siesta.fdf > siesta.out --electrode
+
+echo "Finished: $(date)"
+
+------------------------------------------------------------
+
+Successfully completed.
+
+Resource usage summary:
+
+    CPU time :                                   53855.96 sec.
+    Max Memory :                                 74013 MB
+    Average Memory :                             34106.38 MB
+    Total Requested Memory :                     147456.00 MB
+    Delta Memory :                               73443.00 MB
+    Max Swap :                                   -
+    Max Processes :                              16
+    Max Threads :                                56
+    Run time :                                   4502 sec.
+    Turnaround time :                            16741 sec.
+
+The output (if any) is above this job summary.
+
+
+
+PS:
+
+Read file <siesta_30723779.err> for stderr output of this job.
+

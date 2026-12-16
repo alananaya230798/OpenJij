@@ -1,0 +1,61 @@
+SolutionMethod        Diagon
+
+SystemName  7AGNR
+SystemLabel 7AGNR
+
+==================================================
+==================================================
+# Details about DFT
+
+PAO.BasisSize   SZP
+XC.functional   GGA
+XC.authors      PBE
+Mesh.Cutoff 400 Ry
+
+==================================================
+==================================================
+# K-points
+
+%block kgrid_Monkhorst_Pack
+ 100    0      0      0.0
+ 0      1      0      0.0
+ 0      0      1      0.0
+%endblock kgrid_Monkhorst_Pack
+
+==================================================
+==================================================
+
+# Structure
+ 
+%include 7AGNR.fdf #Change to desired structure
+===================================================
+===================================================
+
+# SCF variables
+DM.MixSCF1   T
+MaxSCFIterations      1000           # Maximum number of SCF iter
+SCF.DM.Tolerance 1.d-4
+SCF.H.Tolerance  1.d-3 eV
+DM.UseSaveDM          true          # to use continuation files
+DM.MixingWeight       0.05          # New DM amount for next SCF cycle
+DM.Tolerance          1.d-4         # Tolerance in maximum difference
+DM.NumberPulay        5
+
+
+==================================================
+==================================================
+
+# Output variables
+
+WriteMullikenPop                1
+WriteBands                      .false.
+SaveRho                         .true.
+SaveDeltaRho                    .false.
+SaveHS                          .true.
+SaveElectrostaticPotential      .true. 
+SaveTotalPotential              no
+WriteCoorXmol                   .true.
+WriteMDXmol                     .true.
+WriteMDhistory                  .false.
+WriteEigenvalues                no
+
